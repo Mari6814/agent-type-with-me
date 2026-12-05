@@ -203,14 +203,16 @@ baseline) for python, plus both test suites.
 
 Feedback after using the first version reshaped the interaction model:
 
-**Interruption is spatial, not global.** Only an edit on the line the agent
-is actively working in (its caret line) is an interruption: the nonce
-rotates, the agent's in-flight submit fails with `stale_nonce`, and the
-`@agent` marker turns red until its next successful op. Edits anywhere
-else — inside or outside the agent's declared section — are *fine*: the
-agent still gets a debounced `human_edit` notification, but its next op
-applies cleanly. This is safe because every op is validated against the
-live buffer at apply time (positions are absolute; diffs verify context).
+**Interruption is region-scoped.** Typing anywhere inside the section the
+agent declared as its working region — or on its active line when no
+region is claimed — interrupts it: the nonce rotates, the in-flight/next
+submit fails with `stale_nonce` (a failed tool call), the `@agent` marker
+turns red until its next successful op, and control is yielded back to the
+human. Edits outside the claimed region only notify the agent (debounced
+`human_edit`) and never block it. An interruption cancels the write but
+never reverts the section — `:AgentTypeStop` is the explicit rollback (see
+below). Safety holds because every op is validated against the live buffer
+at apply time (positions are absolute; diffs verify context).
 
 **Pointing without touching the buffer.** `:AgentTypeAsk <prompt>` sends
 the last visual selection, the prompt, and the marked content straight to
@@ -246,8 +248,19 @@ successful op proves it re-read the buffer (`agent_informed` in the audit
 log). Everything is driven by the same buffer-attachment primitive, so
 typing, paste and undo all behave identically.
 
-**Recordings.** `make record` produces `demo/recording.gif` — the README
-showcase: mark → `:AgentTypeAsk` → scratch plan → declared region → live
+**Session bootstrap & install.** `:AgentTypeStart` writes `<session>/AGENT.md`
+and prints its path — the handoff to the agent window. It carries the
+buffer, mode, session dir, the tool (`atm` when installed, otherwise the
+absolute repo path; docker mode passes `ATM_HOST_REPO` so the briefing
+names the *host* path), example commands, the rules (nonce, never save the
+file), and a ready MCP snippet. It is refreshed on mode changes and deleted
+on stop. `make install` links `atm` and `atm-mcp` into `$(PREFIX)/bin`
+(default `~/.local/bin`); both resolve their repo through the symlink, so
+the checkout stays the implementation, and `make uninstall` removes only
+those two links. The CLI is a one-shot client — each call is a complete
+request over the session files, there is no daemon to start.
+
+**Recordings.** `make record` produces `demo/recording.gif` — the READMEshowcase: mark → `:AgentTypeAsk` → scratch plan → declared region → live
 multi-line rewrite, with a second request arriving mid-typing (which does
 NOT interrupt). `make record-interrupt` produces `demo/interruption.gif`
 for the maintainers: the same-line intrusion, the red `@agent

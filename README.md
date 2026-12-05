@@ -39,10 +39,12 @@ file on disk is untouched. Re-record with `make record`.*
 - gutter **`•`** + amber tint on your lines — **your changes the agent has
   not processed yet**; they clear the moment the agent's next op proves it
   re-read the buffer
-- **`@agent (interrupted)`** in red — you typed into the line the agent is
-  working in: its in-flight op fails and it re-reads before continuing.
-  Editing anything else — inside or outside its section — is fine and
-  never blocks you
+- **`@agent (interrupted)`** in red — you typed **inside the section the
+  agent claimed** (or into its active line): its in-flight op fails and it
+  must re-read before continuing — control is back in your hands. Edits
+  outside the claimed section only notify it and never block you. An
+  interruption never reverts the section; only `:AgentTypeStop` does that
+  (`:AgentTypeStop!` keeps the agent's edits).
 - an optional scratch buffer the agent can open as a split or a
   copen-style bottom popup (plans, diffs it is about to apply, questions)
 
@@ -54,8 +56,25 @@ purpose: `demo/interruption.gif` (re-record with `make record-interrupt`).
 Human side — nvim, plus docker (or a locally installed nvim) and python3:
 
 ```sh
+make install    # links `atm` + `atm-mcp` onto ~/.local/bin (PREFIX=... to change)
 make run        # nvim sandbox in docker, gates run first
 ```
+
+When you run `:AgentTypeStart`, nvim sets up the session and hands you the
+briefing for the other window:
+
+```
+agent_type: live on demo/README.md (auto)
+agent briefing: ~/.local/state/agent-type-with-me/<key>/AGENT.md
+first call: atm watch
+```
+
+Tell your agent to **read that one file** — it contains the live buffer,
+the mode, the session dir, the tool (installed `atm`, or the absolute repo
+path), the first commands to call, the rules (nonce, never save the file)
+and an MCP snippet. `atm` is not a daemon — every call is a complete
+request over the session files, so there is nothing to start or keep
+running.
 
 | command                    | what it does                                    |
 | -------------------------- | ----------------------------------------------- |
@@ -63,25 +82,26 @@ make run        # nvim sandbox in docker, gates run first
 | `:AgentTypeAsk <prompt>`   | send a request about the **marked text**        |
 | `:AgentTypeMode auto`      | switch between review/auto                      |
 | `:AgentTypeStatus`         | revision, agent caret, section, scratch         |
-| `:AgentTypeStop`           | end the session                                 |
+| `:AgentTypeStop`           | end the session (reverts the agent's working section; `!` keeps it) |
 
-Agent side — from the same repo, any shell (or MCP):
+Agent side — from anywhere once installed (`make install`), or as
+`bin/atm` from the repo:
 
 ```sh
-bin/atm status          # live state: revision, nonce, caret, marked text, section
-bin/atm cat             # the LIVE buffer (unsaved edits included)
-bin/atm requests        # your mark-and-ask requests
-bin/atm submit region --line 5 --count 3 --text "tightening the intro"
-bin/atm submit scratch --style bottom --text "plan: ..."
-bin/atm type "hello "   # word-sized op at the agent caret
-bin/atm submit apply_diff --file fix.patch
-bin/atm watch           # block until you type or ask something
+atm status              # live state: revision, nonce, caret, marked text, section
+atm cat                 # the LIVE buffer (unsaved edits included)
+atm requests            # your mark-and-ask requests
+atm submit region --line 5 --count 3 --text "tightening the intro"
+atm submit scratch --style bottom --text "plan: ..."
+atm type "hello "       # word-sized op at the agent caret
+atm submit apply_diff --file fix.patch
+atm watch               # block until you type or ask something
 ```
 
-MCP server for agent harnesses:
+MCP server for agent harnesses (the briefing file prints a ready snippet):
 
 ```json
-{ "mcpServers": { "agent-type": { "command": "/path/to/repo/bin/atm-mcp" } } }
+{ "mcpServers": { "agent-type": { "command": "/path/to/bin/atm-mcp" } } }
 ```
 
 Rejected or interrupted edits come back as failed tool calls (`stale_nonce`
