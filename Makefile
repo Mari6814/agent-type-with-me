@@ -1,8 +1,8 @@
 # Archetype: custom — runnable/command with a gate-only build.
 # Products are source, not binaries: a nvim plugin (nvim-plugin/), an agent
 # CLI + MCP server (bin/, python/), and a docker sandbox image (Dockerfile).
-# Nothing is installed onto the machine; everything runs from the checkout,
-# with runtime state under the XDG state dir (or $ATM_DIR).
+# The agent tools are optionally linked onto PATH by `make install`; runtime
+# state lives under the XDG state dir (or $ATM_DIR).
 # Default: build — format + lint + test, then you are ready to collaborate.
 
 SHELL := /bin/bash
@@ -17,6 +17,8 @@ LUA_IMAGE := alpine:3.20
 PY_IMAGE := ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 LUA_FILES := $(shell find nvim-plugin sandbox -name '*.lua')
 PY_FILES := python/atm_core.py bin/atm bin/atm-mcp demo/record_agent.py demo/render_gif.py
+PREFIX ?= $(HOME)/.local
+BINDIR := $(PREFIX)/bin
 LUA_TOOLRUN := docker run --rm -e RUN_UID="$(shell id -u)" -e RUN_GID="$(shell id -g)" \
 	-v "$(REPO):/ws" -w /ws $(LUA_IMAGE) \
 	sh -c 'apk add -q luacheck stylua su-exec >/dev/null 2>&1; exec su-exec "$$RUN_UID:$$RUN_GID" "$$@"' sh
@@ -25,7 +27,7 @@ PY_TOOLRUN := docker run --rm -u "$(shell id -u):$(shell id -g)" -e HOME=/tmp \
 	-v "$(REPO):/ws" -w /ws $(PY_IMAGE) \
 	sh -c 'exec uvx --quiet ruff "$$@"' sh
 
-.PHONY: build format lint test check image run demo clean help
+.PHONY: build format lint test check image run demo record record-interrupt clean help install uninstall
 
 build: format lint test
 	@echo "build: gates passed — plugin, CLI and MCP server are ready"
@@ -79,6 +81,26 @@ record-interrupt: image
 clean:
 	rm -rf "$(REPO)/tmp" "$(REPO)/tests/integration/artifacts"
 
+# link the agent-side tools onto your PATH (~/.local/bin by default).
+# they resolve their own repo location, so the links stay valid.
+install: build
+	mkdir -p "$(BINDIR)"
+	ln -sfn "$(REPO)/bin/atm" "$(BINDIR)/atm"
+	ln -sfn "$(REPO)/bin/atm-mcp" "$(BINDIR)/atm-mcp"
+	@echo "installed $(BINDIR)/atm -> $(REPO)/bin/atm"
+	@echo "installed $(BINDIR)/atm-mcp -> $(REPO)/bin/atm-mcp"
+	@echo "agents now just run: atm status | atm watch"
+
+uninstall:
+	@for f in atm atm-mcp; do \
+	  target="$(REPO)/bin/$$f"; \
+	  if [ -L "$(BINDIR)/$$f" ] && [ "$$(readlink "$(BINDIR)/$$f")" = "$$target" ]; then \
+	    rm -f "$(BINDIR)/$$f"; echo "removed $(BINDIR)/$$f"; \
+	  else \
+	    echo "skipped $(BINDIR)/$$f (not installed by this repo)"; \
+	  fi; \
+	done
+
 help:
 	@echo "Default action: build (format + lint + test)"
 	@echo ""
@@ -93,4 +115,6 @@ help:
 	@echo "  record  re-record the README showcase GIF (docker nvim + scripted agent)"
 	@echo "  record-interrupt  re-record the interruption close-up GIF"
 	@echo "  clean   remove tmp/ and test artifacts (repo-local only)"
+	@echo "  install link atm + atm-mcp onto PATH (PREFIX=$(PREFIX), default ~/.local)"
+	@echo "  uninstall remove only what install placed"
 	@echo "  help    this listing"

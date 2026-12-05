@@ -101,6 +101,8 @@ def handle_status(args: argparse.Namespace) -> int:
         print(f"selection:    {sel}")
         print(f"interrupted:   {inter}")
         print(f"region:        {reg}")
+        rest = "yes -- :AgentTypeStop reverts it" if state.get("restorable") else "no"
+        print(f"restorable:    {rest}")
         print(f"scratch:       {scr}")
         print(f"human cursor: {cursor[0]},{cursor[1]}")
         print(f"lines:        {state.get('lines')}")
