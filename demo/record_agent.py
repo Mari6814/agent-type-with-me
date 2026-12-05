@@ -148,7 +148,7 @@ class AgentSession:
                 self.transcript,
                 {"word": i, "ok": True, "revision": resp["revision"]},
             )
-            time.sleep(0.28)
+            time.sleep(0.06)
 
 
 def handle_request(
@@ -167,22 +167,35 @@ def handle_request(
     s.rewrite_section(start, end - start + 1, new_lines, note, pause)
 
 
+ASK_ANSWER = [
+    "answer (nothing edited -- you asked, so I reply here)",
+    "",
+    '"--plain-errors" appears in this buffer only here:',
+    '  ## Flags, line 10 -> "The --plain-errors flag is gone"',
+    "",
+    'Everything else now says "structured JSON errors".',
+    "The runbook moved into the repo.",
+]
+
+
 def scenario_ask(d: Path, transcript: list[dict[str, Any]]) -> int:
-    """Serve two mark-and-ask requests, the second arriving mid-typing."""
+    """Serve two edit requests, then answer a question in a scratch split."""
     s = AgentSession(d, transcript)
-    plan = "agent plan:\n1. tighten the intro\n2. update the flags section"
-    s.submit("scratch", {"text": plan, "style": "bottom"})
 
     req1 = wait_request(d)
     handle_request(s, req1, INTRO_LINES, "tightening the intro")
 
     req2 = wait_request(d, after=req1["n"])
     handle_request(s, req2, FLAGS_LINES, "updating flags")
-
     s.submit("region", {"line": 0})
-    s.submit("scratch", {"text": ""})
+
+    # a question, not an edit request: the agent answers instead of typing
+    req3 = wait_request(d, after=req2["n"])
+    record(s.transcript, {"question": req3["prompt"]})
+    s.submit("scratch", {"text": "\n".join(ASK_ANSWER), "style": "bottom"})
+
     interrupted = sum(1 for t in transcript if t.get("interrupted"))
-    return len([t for t in transcript if "request" in t]), interrupted
+    return len([t for t in transcript if "request" in t or "question" in t]), interrupted
 
 
 def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], pause: Pause) -> tuple[int, int]:

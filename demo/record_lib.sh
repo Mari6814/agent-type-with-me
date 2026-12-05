@@ -71,6 +71,10 @@ done'
 }
 
 rec_session() {
+  # a pleasant typing animation for the recording (the scripted agent can
+  # then submit quickly; the plugin paces what the viewer sees)
+  keys ':lua vim.g.agent_type_typing_ms = 25'
+  keys Enter
   keys ':AgentTypeStart auto'
   keys Enter
   local i

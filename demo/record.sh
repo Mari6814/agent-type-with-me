@@ -36,7 +36,7 @@ keys Enter
 keys gg
 sleep 0.4
 
-echo "== agent: plan scratch, region, live multi-line rewrite =="
+echo "== agent just types; you queue the next edit while it works =="
 python3 demo/record_agent.py --scenario ask --dir "$STATE" \
   --out tmp/rec-transcript.jsonl >tmp/rec-agent.out 2>&1 &
 AGENT=$!
@@ -59,18 +59,39 @@ type_chunks ':AgentTypeAsk ' 'update flags: ' 'json errors only, ' 'drop the leg
 keys Enter
 keys gg
 
+echo "== wait for the edits to finish, then ask a QUESTION (no edit expected) =="
+for _ in $(seq 1 150); do
+  if [ "$(bin/atm status --json 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("region"))' 2>/dev/null)" = "None" ]; then
+    break
+  fi
+  sleep 0.2
+done
+PARA3="$(buffer_line_of 'Errors are JSON only')"
+keys ":$PARA3"
+keys Enter
+sleep 0.35
+keys V
+sleep 0.3
+keys j
+sleep 0.3
+keys Escape
+sleep 0.3
+type_chunks ':AgentTypeAsk ' 'where else is ' 'the --plain-errors ' 'flag referenced?'
+keys Enter
+keys gg
+
 wait "$AGENT" || {
   echo "scripted agent failed:" >&2
   cat tmp/rec-agent.out >&2
   exit 1
 }
-grep -q '"requests": 2' tmp/rec-agent.out || {
-  echo "agent did not serve both requests:" >&2
+grep -q '"requests": 3' tmp/rec-agent.out || {
+  echo "agent did not serve all three requests:" >&2
   cat tmp/rec-agent.out >&2
   exit 1
 }
 
-echo "== both sections rewritten; stopping the recorder =="
+echo "== edits landed; the question was answered in a scratch panel =="
 sleep 0.5
 rec_finish demo/recording.gif
 echo "RECORDING-DONE"
