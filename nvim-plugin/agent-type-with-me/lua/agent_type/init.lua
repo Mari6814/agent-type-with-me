@@ -11,8 +11,8 @@ function M.start(opts)
   return session.start(opts)
 end
 
-function M.stop(reason)
-  return session.stop(reason)
+function M.stop(reason, opts)
+  return session.stop(reason, opts)
 end
 
 function M.set_mode(mode)

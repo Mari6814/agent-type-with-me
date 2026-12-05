@@ -32,9 +32,15 @@ end, {
   desc = "Start agent-type collaboration on this buffer (review|auto)",
 })
 
-vim.api.nvim_create_user_command("AgentTypeStop", function()
-  require("agent_type").stop("user_stop")
-end, { desc = "Stop the agent-type session" })
+-- Stop the session. If the agent has a declared working section, stopping
+-- reverts it to its pre-edit snapshot and the agent's next call fails with
+-- session_stopped. Use :AgentTypeStop! to keep the agent's edits.
+vim.api.nvim_create_user_command("AgentTypeStop", function(opts)
+  require("agent_type").stop(nil, { restore = not opts.bang })
+end, {
+  bang = true,
+  desc = "Stop the session; reverts the agent's working section (! keeps its edits)",
+})
 
 vim.api.nvim_create_user_command("AgentTypeMode", function(opts)
   local m = vim.trim(opts.args or ""):lower()

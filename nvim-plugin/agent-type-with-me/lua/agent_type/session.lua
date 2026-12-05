@@ -56,6 +56,7 @@ local S = {
   region_mark = nil,
   region = nil,
   region_note = nil,
+  region_snapshot = nil,
   scratch = nil,
   human_marks = {},
   pending = nil,
@@ -134,6 +135,7 @@ local function state_obj()
     interrupted = S.interrupted,
     region = S.region,
     region_note = S.region_note,
+    restorable = S.region_snapshot ~= nil,
     scratch = scratch_state(),
     cursor = human_cursor(),
     lines = api.nvim_buf_line_count(S.buf),
@@ -308,6 +310,59 @@ local function mark_human_lines(a, b)
   end
 end
 
+-- Region snapshots power the abort semantics: when the agent declares a NEW
+-- working section we remember its pristine lines; stopping the session then
+-- puts them back and the agent's next call fails with session_stopped.
+local function clear_snapshot()
+  if not S.region_snapshot then
+    return
+  end
+  if S.region_snapshot.anchor then
+    pcall(api.nvim_buf_del_extmark, S.buf, S.ns, S.region_snapshot.anchor)
+  end
+  S.region_snapshot = nil
+end
+
+local function snapshot_region(from, to)
+  clear_snapshot()
+  S.region_snapshot = {
+    lines = api.nvim_buf_get_lines(S.buf, from - 1, to, false),
+    start_line = from,
+    anchor = api.nvim_buf_set_extmark(S.buf, S.ns, from - 1, 0, {
+      right_gravity = false,
+    }),
+  }
+end
+
+local function restore_region()
+  local snap = S.region_snapshot
+  if not snap then
+    return false
+  end
+  local start_row = snap.start_line - 1
+  local ok, row = pcall(api.nvim_buf_get_extmark_by_id, S.buf, S.ns, snap.anchor, {})
+  if ok and type(row) == "number" then
+    start_row = row
+  end
+  local n = api.nvim_buf_line_count(S.buf)
+  start_row = math.max(0, math.min(start_row, n - 1))
+  local count = #snap.lines
+  if S.region then
+    count = math.max(1, S.region[2] - S.region[1] + 1)
+  end
+  local end_row = math.min(n, start_row + count)
+  S.applying = true
+  api.nvim_buf_set_lines(S.buf, start_row, end_row, false, snap.lines)
+  S.applying = false
+  S.tick = api.nvim_buf_get_changedtick(S.buf)
+  S.revision = S.revision + 1
+  rotate_nonce()
+  write_snapshot()
+  log_event("restore", string.format("lines %d-%d", start_row + 1, start_row + #snap.lines))
+  clear_snapshot()
+  return true
+end
+
 -- The agent's scratch buffer: a named, read-only buffer the agent can show
 -- in a split (side by side) or a bottom popup, copen-style.
 local function scratch_win()
@@ -431,11 +486,19 @@ local function apply_now(seq, op, args, echo)
   end
   if result.region then
     if #result.region > 0 then
+      local from, to = result.region[1], result.region[2]
+      local overlaps = S.region ~= nil and from <= S.region[2] and to >= S.region[1]
+      if not overlaps then
+        -- a fresh work item: remember the section as it is right now, so
+        -- stopping the session can restore it
+        snapshot_region(from, to)
+      end
       S.region = result.region
       S.region_note = result.region_note
     else
       S.region = nil
       S.region_note = nil
+      clear_snapshot()
     end
   end
   if result.scratch then
@@ -593,18 +656,22 @@ local function on_lines(_, _, tick, firstline, lastline, new_lastline)
   end
   S.tick = tick
   S.revision = S.revision + 1
-  -- Did the human touch the line the agent is actively working in? Only that
-  -- is a true interruption (their in-flight ops on that line are unsafe);
-  -- edits anywhere else — inside or outside the declared region — are fine:
-  -- the agent gets notified and its next op still applies cleanly.
+  -- Typing anywhere in the section the agent CLAIMED as its working region
+  -- (or on its active line when no region is claimed) is an interruption:
+  -- the in-flight write is refused and control is yielded back to the human.
+  -- Edits outside the claimed region only notify the agent and never block.
   local caret_row = S.caret[1] - 1
   local last_touched = math.max(lastline, new_lastline) - 1
-  local touched_caret = caret_row >= firstline and caret_row <= last_touched
-  if touched_caret and S.agent_seen and not S.interrupted then
+  local in_region = S.region ~= nil
+    and firstline <= S.region[2] - 1
+    and last_touched >= S.region[1] - 1
+  local touches_caret = caret_row >= firstline and caret_row <= last_touched
+  local touched = in_region or touches_caret
+  if touched and S.agent_seen and not S.interrupted then
     S.interrupted = true
     log_event("interrupt", "rev=" .. S.revision)
   end
-  if touched_caret then
+  if touched then
     rotate_nonce()
   end
   mark_human_lines(firstline, last_touched)
@@ -612,7 +679,10 @@ local function on_lines(_, _, tick, firstline, lastline, new_lastline)
   write_state()
   draw_caret()
   draw_region()
-  log_event("human_edit", string.format("rev=%d%s", S.revision, touched_caret and " caret" or ""))
+  log_event(
+    "human_edit",
+    string.format("rev=%d%s", S.revision, touched and (in_region and " region" or " caret") or "")
+  )
   schedule_notify()
 end
 
@@ -640,6 +710,79 @@ local function default_dir()
   local state_root = vim.fn.fnamemodify(vim.fn.stdpath("state"), ":h")
   local key = vim.fn.sha256(uv.cwd() or "."):sub(1, 12)
   return state_root .. "/agent-type-with-me/" .. key
+end
+
+local function write_agent_brief()
+  local repo = os.getenv("ATM_HOST_REPO") or os.getenv("ATM_REPO")
+  -- in docker mode nvim sees /state while the agent reads the host path
+  local session_dir = os.getenv("ATM_HOST_STATE") or S.dir
+  local installed = vim.fn.executable("atm") == 1
+  local tool
+  if installed then
+    tool = "atm"
+  elseif repo and repo ~= "" then
+    tool = repo .. "/bin/atm"
+  else
+    tool = "bin/atm"
+  end
+  local mcp
+  if repo and repo ~= "" then
+    mcp = repo .. "/bin/atm-mcp"
+  elseif installed then
+    mcp = "atm-mcp"
+  else
+    mcp = "bin/atm-mcp"
+  end
+  local bufname = api.nvim_buf_get_name(S.buf)
+  local mode_line = S.mode == "review" and "review (the human confirms every edit)"
+    or "auto (edits apply directly)"
+  local lines = {
+    "# agent-type-with-me — live session",
+    "",
+    "The human is editing this buffer in nvim RIGHT NOW. You can read it and",
+    "type into it through the tool below. The file on disk is NOT written;",
+    "only the live buffer changes (saving stays the human's job).",
+    "",
+    "- buffer:     " .. bufname,
+    "- mode:       " .. mode_line,
+    "- session:    " .. session_dir,
+    "- tool:       " .. tool,
+    "- mcp server: " .. mcp,
+    "",
+    "Start with:",
+    "",
+    "    " .. tool .. " status        # revision, nonce, marked text, section",
+    "    " .. tool .. " cat           # the live buffer (unsaved edits included)",
+    "    " .. tool .. " watch         # block until the human types or asks",
+    "",
+    "If you run the tool from another directory, pass --dir " .. session_dir,
+    "",
+    "How it works (short): every submit must carry the nonce from `status`.",
+    "Type word-sized ops: " .. tool .. ' type "next words "',
+    "Declare the section you work on: "
+      .. tool
+      .. ' submit region --line L --count N --text "what you are doing"',
+    "Plan or ask in a scratch split: " .. tool .. ' submit scratch --style bottom --text "..."',
+    "If the human types anywhere in the section you declared (or on the",
+    "line you are typing), your submit fails with stale_nonce: they take",
+    "control back — re-read and continue. Edits outside your section do",
+    "not block you. An interruption never reverts the section. Only",
+    ":AgentTypeStop (from the human) reverts it; never write or save the",
+    "file yourself.",
+    "If the human stops the session, your next call fails with",
+    "session_stopped and the working section is reverted: re-read before",
+    "acting.",
+    "",
+    "The human can request changes with :AgentTypeAsk (mark text + prompt) or",
+    "inline `# agent: ...` comments; `" .. tool .. " requests` lists them.",
+    "",
+    "MCP harness config:",
+    "",
+    '    {"mcpServers": {"agent-type": {"command": "' .. mcp .. '",',
+    '     "env": {"ATM_DIR": "' .. session_dir .. '"}}}}',
+  }
+  util.write_file(S.dir .. "/AGENT.md", table.concat(lines, "\n") .. "\n")
+  return tool, session_dir
 end
 
 function M.start(opts)
@@ -687,6 +830,7 @@ function M.start(opts)
   S.region = nil
   S.region_note = nil
   S.region_mark = nil
+  S.region_snapshot = nil
   S.scratch = nil
   S.human_marks = {}
   rotate_nonce()
@@ -760,26 +904,63 @@ function M.start(opts)
   write_state()
   draw_caret()
   draw_region()
+  local tool, session_dir = write_agent_brief()
   log_event("session_start", string.format("mode=%s buf=%s", S.mode, api.nvim_buf_get_name(S.buf)))
   log_notification("session_start", { mode = S.mode, buffer = api.nvim_buf_get_name(S.buf) })
   vim.notify(
-    "agent_type: collaborating on " .. api.nvim_buf_get_name(S.buf) .. " (mode: " .. S.mode .. ")"
+    string.format(
+      "agent_type: live on %s (%s)\nagent briefing: %s/AGENT.md\nfirst call: %s watch",
+      api.nvim_buf_get_name(S.buf),
+      S.mode,
+      session_dir,
+      tool
+    )
   )
   return true
 end
 
-function M.stop(reason)
+function M.stop(reason, opts)
   if not S.active then
     return
   end
+  opts = opts or {}
+  -- abort semantics: stopping while the agent has a declared section puts
+  -- that section back exactly as it was before the agent touched it
+  local restored = false
+  if opts.restore and S.region_snapshot then
+    restored = restore_region()
+  end
+  clear_snapshot()
+  if reason == nil then
+    reason = restored and "user_abort_restored" or "user_stop"
+  end
   flush_notify()
+  local stop_detail = "the human stopped the session"
+    .. (restored and " and reverted the working section" or "")
   if S.pending then
-    respond(
-      S.pending.seq,
-      { ok = false, error = "session_stopped", revision = S.revision },
-      S.pending.echo
-    )
+    respond(S.pending.seq, {
+      ok = false,
+      error = "session_stopped",
+      detail = stop_detail,
+      revision = S.revision,
+    }, S.pending.echo)
     S.pending = nil
+  end
+  -- drain requests that raced in just before the stop: they must get a
+  -- failed tool call, never a silent timeout
+  for _, name in ipairs(util.list_dir(S.dir, "req-") or {}) do
+    local seq = tonumber(name:match("^req%-(%d+)%.json$"))
+    local path = S.dir .. "/" .. name
+    local req = util.read_json(path)
+    if seq then
+      respond(seq, {
+        ok = false,
+        error = "session_stopped",
+        detail = stop_detail,
+        revision = S.revision,
+      }, type(req) == "table" and req.echo or nil)
+    end
+    util.unlink(path)
   end
   review.close_all()
   if S.timer then
@@ -822,6 +1003,8 @@ function M.stop(reason)
   S.active = false
   S.interrupted = false
   S.agent_seen = false
+  -- a stale briefing would mislead an agent looking for a live session
+  util.unlink(dir .. "/AGENT.md")
   log_notification("session_stop", { reason = reason or "ok" })
   log_event("session_stop", reason or "ok")
   util.write_json(dir .. "/state.json", {
@@ -829,9 +1012,15 @@ function M.stop(reason)
     session = S.session,
     reason = reason or "ok",
     revision = S.revision,
+    restored_region = restored,
     stopped_at = util.now(),
   })
-  vim.notify("agent_type: stopped (" .. (reason or "ok") .. ")")
+  vim.notify(
+    "agent_type: stopped ("
+      .. (reason or "ok")
+      .. ")"
+      .. (restored and " — working section restored" or "")
+  )
 end
 
 function M.set_mode(mode)
@@ -841,6 +1030,7 @@ function M.set_mode(mode)
   S.mode = mode
   if S.active then
     write_state()
+    write_agent_brief()
   end
   log_event("mode", mode)
   vim.notify("agent_type: mode = " .. mode)
