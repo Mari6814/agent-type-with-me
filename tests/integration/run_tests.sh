@@ -50,6 +50,11 @@ t_start_auto() {
   fi
   assert_contains "session_start notification" '"kind": "session_start"' "$(atm notifications)"
   assert_contains "session_start in audit log" "session_start" "$(cat "$STATE/events.log")"
+  # the agent briefing: nvim tells the agent where to look and how to call it
+  assert_eq "agent briefing written" "yes" "$([ -f "$STATE/AGENT.md" ] && echo yes || echo no)"
+  assert_contains "briefing points at the repo CLI" "$REPO/bin/atm status" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing names the session dir" "$STATE" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing explains watch" "watch" "$(cat "$STATE/AGENT.md")"
   stop_nvim atm-t2
 }
 
@@ -98,6 +103,8 @@ t_stale_nonce() {
 # ---------------------------------------------- human interrupts the agent
 t_interrupt() {
   start_nvim atm-t5 demo/README.md -c 'AgentTypeStart auto' || return 1
+  # the agent declares the section it is about to stream into
+  atm submit region --line 13 --count 1 --text "agent stream" >/dev/null
   rm -f "$STATE/human_signal" "$STATE/agent_paused"
   # the agent reads state, then pauses (word 2); the human edits THE AGENT'S
   # ACTIVE LINE during the pause, so the agent's prepared submit MUST fail
@@ -129,6 +136,10 @@ t_interrupt() {
   assert_contains "agent text landed in its line" "Hello from the human.Agent words flow here." "$(atm cat)"
   assert_contains "human note coexists in the same line" "keep the tone" "$(atm cat)"
   assert_eq "interruption cleared after recovery" "False" "$(atm status --json | jget interrupted)"
+  # an interruption cancels the in-flight write but never reverts the section
+  assert_eq "interruption did not revert the section" "True" "$(atm status --json | jget restorable)"
+  assert_eq "region still declared after interruption" "[13,13]" \
+    "$(atm status --json | jget region | tr -d ' ')"
   assert_contains "human edit is in the audit log" "human_edit" "$(cat "$STATE/events.log")"
   # buffered notifications: a burst of keystrokes => ONE human_edit notice
   # (nvim debounces the feed; give the 400ms flush time to land)
@@ -145,22 +156,40 @@ t_interrupt() {
 # ------------------------------------------- edits elsewhere do NOT interrupt
 t_soft_edit() {
   start_nvim atm-t14 demo/README.md -c 'AgentTypeStart auto' || return 1
-  # one successful op: the agent is established with its caret at line 13
+  # the agent claims lines 10-12 as its region, with its caret parked outside
+  atm submit region --line 10 --count 3 --text "working the notes" >/dev/null
   atm submit move --line 13 --col 21 >/dev/null
   local nonce
   nonce="$(atm status --json | jget nonce)"
-  # the human edits a DIFFERENT line entirely
+
+  # OUTSIDE the claimed region: no interruption, prepared ops still apply
   remote atm-t14 'Gohuman edits elsewhere<Esc>'
-  wait_for "human edit landed elsewhere" 100 bash -c 'bin/atm cat | grep -q "human edits elsewhere"'
-  assert_eq "no interruption outside the agent's line" "False" "$(atm status --json | jget interrupted)"
-  # ... so the op prepared BEFORE the human edit still applies cleanly
+  wait_for "human edit landed outside the region" 100 bash -c \
+    'bin/atm cat | grep -q "human edits elsewhere"'
+  assert_eq "no interruption outside the claimed region" "False" \
+    "$(atm status --json | jget interrupted)"
   atm submit insert --text "still " --nonce "$nonce" >"$ART/t14.out" 2>&1
   assert_eq "pre-edited submit still applies" "0" "$?"
-  # (nvim debounces the human feed; give the flush time to land)
   wait_for "human_edit notification flushed" 100 sh -c \
     'bin/atm notifications | grep -q "\"kind\": \"human_edit\""'
   assert_contains "human notified anyway" '"kind": "human_edit"' "$(atm notifications)"
   assert_eq "interruption flag still clear" "False" "$(atm status --json | jget interrupted)"
+
+  # INSIDE the claimed region (not the caret line): that IS an interruption
+  local nonce2
+  nonce2="$(atm status --json | jget nonce)"
+  remote atm-t14 ':11<CR>'
+  remote atm-t14 'A'
+  remote atm-t14 ' human tweak inside the region'
+  remote atm-t14 '<Esc>'
+  wait_for "human edit landed inside the region" 100 bash -c \
+    'bin/atm cat | grep -q "human tweak inside the region"'
+  assert_eq "typing in the claimed region interrupts" "True" \
+    "$(atm status --json | jget interrupted)"
+  assert_contains "interruption recorded as region-scoped" "region" "$(cat "$STATE/events.log")"
+  atm submit insert --text "stale " --nonce "$nonce2" >"$ART/t14b.out" 2>&1
+  assert_eq "op prepared before the in-region edit is refused" "1" "$?"
+  assert_contains "refusal names stale_nonce" "stale_nonce" "$(cat "$ART/t14b.out")"
   stop_nvim atm-t14
 }
 
@@ -354,6 +383,39 @@ t_stop() {
   assert_contains "stopped reason reported" "user_stop" "$(atm status --json 2>/dev/null || cat "$STATE/state.json")"
   assert_contains "session_stop notification" '"kind": "session_stop"' "$(atm notifications)"
   stop_nvim atm-t10
+
+  # bang: stop WITHOUT reverting the agent's declared section
+  start_nvim atm-t10b demo/README.md -c 'AgentTypeStart auto' || return 1
+  atm submit region --line 13 --count 1 --text "reworking" >/dev/null
+  atm submit replace_line --line 13 --text "Keep me." >/dev/null
+  remote atm-t10b ':AgentTypeStop!<CR>'
+  sleep 0.4
+  assert_contains "bang keeps the agent's edits" "Keep me." "$(atm cat)"
+  stop_nvim atm-t10b
+}
+
+# ------------------------- stop while a section is active: abort and restore
+t_abort_restore() {
+  start_nvim atm-t17 demo/README.md -c 'AgentTypeStart auto' || return 1
+  # the agent declares its section and edits it
+  atm submit region --line 13 --count 1 --text "reworking the greeting" >/dev/null
+  assert_eq "declared section is restorable" "True" "$(atm status --json | jget restorable)"
+  atm submit replace_line --line 13 --text "Agent was here." >/dev/null
+  assert_contains "agent edit applied" "Agent was here." "$(atm cat)"
+
+  # the human stops: the section reverts, and the agent's calls start failing
+  remote atm-t17 ':AgentTypeStop<CR>'
+  sleep 0.4
+  assert_contains "working section reverted" "Hello from the human." "$(atm cat)"
+  assert_not_contains "agent edit gone" "Agent was here." "$(atm cat)"
+  assert_contains "restore recorded in the audit log" $'\trestore\t' "$(cat "$STATE/events.log")"
+  atm status >"$ART/t17.out" 2>&1
+  assert_eq "session is over for the agent" "3" "$?"
+  assert_contains "the abort reason is explicit" "user_abort_restored" "$(cat "$ART/t17.out")"
+  atm submit insert --text "late " >"$ART/t17b.out" 2>&1
+  assert_eq "late submit is a failed tool call" "3" "$?"
+  assert_contains "late submit explains why" "not active" "$(cat "$ART/t17b.out")"
+  stop_nvim atm-t17
 }
 
 # ------------------------------------------------- MCP server against live nvim
@@ -482,7 +544,7 @@ t_ask() {
 }
 
 # ---------------------------------------------------------------------- main
-SCENARIOS=(t_iso t_start_auto t_type_words t_selection t_stale_nonce t_interrupt t_soft_edit t_review t_ops t_diff t_undo t_stop t_region t_scratch t_ask t_mcp_live)
+SCENARIOS=(t_iso t_start_auto t_type_words t_selection t_stale_nonce t_interrupt t_soft_edit t_review t_ops t_diff t_undo t_stop t_abort_restore t_region t_scratch t_ask t_mcp_live)
 for t in "${SCENARIOS[@]}"; do
   say ""
   say "=== $t ==="
