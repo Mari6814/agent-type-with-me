@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import secrets
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -54,11 +55,17 @@ class SubmitTimeoutError(AtmError):
 
 
 def state_root() -> Path:
-    """Return $XDG_STATE_HOME or its default (~/.local/state), Linux & mac."""
-    xdg = os.environ.get("XDG_STATE_HOME")
-    if xdg:
-        return Path(xdg)
-    return Path.home() / ".local" / "state"
+    """Ephemeral runtime root for live sessions.
+
+    Session dirs are runtime state, not durable app state: they live in
+    $XDG_RUNTIME_DIR (per-login, wiped at logout on linux), else the OS temp
+    dir (per-user on macOS, honoring $TMPDIR), under a private 0700 app dir.
+    $ATM_DIR overrides.
+    """
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return Path(runtime)
+    return Path(tempfile.gettempdir())
 
 
 def session_dir_for(project_root: Path) -> Path:

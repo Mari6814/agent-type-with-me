@@ -695,21 +695,29 @@ local function read_config()
   S.keep_responses = vim.g.agent_type_keep_responses or S.keep_responses
 end
 
--- Default session dir, portable (Linux & macOS), matching python/atm_core.py:
+-- Default session dir: ephemeral by design, matching python/atm_core.py:
 --   $ATM_DIR (explicit override; docker mode sets /state)
---   $XDG_STATE_HOME/agent-type-with-me/<sha12(nvim-cwd)>
---   ~/.local/state/agent-type-with-me/<sha12(nvim-cwd)>  (XDG default)
+--   $XDG_RUNTIME_DIR/agent-type-with-me/<sha12(nvim-cwd)>   (per login)
+--   $TMPDIR/agent-type-with-me/<sha12(nvim-cwd)>            (macOS)
+--   /tmp/agent-type-with-me/<sha12(nvim-cwd)>               (fallback)
 -- The agent CLI computes the identical path, so both sides meet without any
 -- configuration as long as they share the working directory (or use ATM_DIR).
+local function env_nonempty(name)
+  local value = os.getenv(name)
+  if value and value ~= "" then
+    return value
+  end
+  return nil
+end
+
 local function default_dir()
-  local env_dir = os.getenv("ATM_DIR")
-  if env_dir and env_dir ~= "" then
+  local env_dir = env_nonempty("ATM_DIR")
+  if env_dir then
     return env_dir
   end
-  -- stdpath("state") is <XDG_STATE_HOME>/nvim; take its parent
-  local state_root = vim.fn.fnamemodify(vim.fn.stdpath("state"), ":h")
+  local root = env_nonempty("XDG_RUNTIME_DIR") or env_nonempty("TMPDIR") or "/tmp"
   local key = vim.fn.sha256(uv.cwd() or "."):sub(1, 12)
-  return state_root .. "/agent-type-with-me/" .. key
+  return root .. "/agent-type-with-me/" .. key
 end
 
 local function write_agent_brief()
@@ -797,6 +805,12 @@ function M.start(opts)
     vim.notify(err, vim.log.levels.ERROR)
     return false
   end
+  -- session data is private to the user (buffer content, nonces): 0700
+  pcall(uv.fs_chmod, vim.fn.fnamemodify(dir, ":h"), 448)
+  pcall(uv.fs_chmod, dir, 448)
+  -- notifications are session-scoped (n restarts at 0): never let an old
+  -- session's feed leak a stale human_request into this one
+  util.write_file(dir .. "/notifications.jsonl", "")
   if opts.mode ~= "auto" and opts.mode ~= "review" then
     vim.notify("agent_type: mode must be 'auto' or 'review'", vim.log.levels.ERROR)
     return false

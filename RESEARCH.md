@@ -149,8 +149,11 @@ prompt any other way rejects the edit, never leaves it pending.
   copy of `sandbox/init.lua`) to `${TMPDIR:-/tmp}`; data/state/cache keep
   their proper defaults. Verified inside the sandbox by the `t_iso`
   integration test, which asserts `stdpath()` outputs directly.
-- Collaboration state goes to the **XDG state root**:
-  `${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha256(cwd)[:12]>`.
+- Collaboration state is **ephemeral by design** and lives in the runtime
+  temp root: `$XDG_RUNTIME_DIR` (per login, 0700, wiped at logout on linux)
+  → `$TMPDIR` (per-user on macos) → `/tmp`, under
+  `agent-type-with-me/<sha256(cwd)[:12]>`. Sessions are runtime state, not
+  durable app data, so they must not accumulate in `~/.local/state`.
   The key is computed identically on both sides with portable primitives
   (python `hashlib` ↔ nvim's built-in `vim.fn.sha256`) — no
   `sha256sum`-vs-`shasum` divergence between linux and mac.
@@ -273,7 +276,7 @@ lose cell attributes).
 ## Protocol reference (moved out of the README)
 
 Files under the session dir
-(`${ATM_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha12(cwd)>}`):
+(`${ATM_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/agent-type-with-me/<sha12(cwd)>}`):
 
 ```
 state.json           live state: revision, nonce, last_seq, mode, caret,
@@ -308,10 +311,12 @@ events.log           audit log of every applied/rejected op and state change
   identical on linux and macos; nvim never uses `~/Library`.
 - the one-time sandbox config is generated into `${TMPDIR:-/tmp}` at
   launch (`sandbox/init.lua` is the template) and removed afterwards.
-- collaboration state lives at
-  `${ATM_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha12(cwd)>}`
-  — both sides compute the identical path (python `hashlib` ↔ nvim
-  `vim.fn.sha256`); `--dir` / `$ATM_DIR` override everything.
+- collaboration state is **ephemeral** and lives at
+  `${ATM_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/agent-type-with-me/<sha12(cwd)>}`
+  (0700; wiped at logout on linux, at temp cleanup on macos — sessions are
+  runtime state, not durable app data) — both sides compute the identical
+  path (python `hashlib` ↔ nvim `vim.fn.sha256`); `--dir` / `$ATM_DIR`
+  override everything.
 - docker mode bind-mounts that dir into the container at `/state`, so the
   host CLI and containerized nvim share the same protocol files.
 - bash 3.2 compatible scripts, `${TMPDIR:-/tmp}` for one-time files, no

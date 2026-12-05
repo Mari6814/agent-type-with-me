@@ -37,6 +37,7 @@ else
   STATE_DIR="$("$REPO/bin/atm" state-dir --for "$REPO")"
 fi
 mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR" 2>/dev/null || true
 
 TTY_ARGS=()
 if [ -t 0 ] && [ -t 1 ]; then

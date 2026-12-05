@@ -94,18 +94,23 @@ class FakePlugin:
 
 
 class EnvIsolatedTestCase(unittest.TestCase):
-    """Base: temp XDG_STATE_HOME + fake session dir + saved cwd."""
+    """Base: temp runtime root + fake session dir + saved cwd."""
 
     def setUp(self) -> None:
         self._saved_cwd = Path.cwd()
         self._tmp = tempfile.TemporaryDirectory(prefix="atm-test.")
         self.root = Path(self._tmp.name)
-        self.state_root = self.root / "state"
+        self.state_root = self.root / "runtime"
         self.project = self.root / "project"
         self.project.mkdir(parents=True)
         self._env = mock.patch.dict(
             os.environ,
-            {"XDG_STATE_HOME": str(self.state_root), "ATM_DIR": ""},
+            {
+                "XDG_RUNTIME_DIR": str(self.state_root),
+                "TMPDIR": "",
+                "XDG_STATE_HOME": "",
+                "ATM_DIR": "",
+            },
         )
         self._env.start()
         self.session_dir = core.session_dir_for(self.project)
@@ -146,12 +151,23 @@ class TestPaths(EnvIsolatedTestCase):
         self.assertEqual(core.session_dir_for(self.project), core.session_dir_for(self.project))
         self.assertNotEqual(core.session_dir_for(self.project), core.session_dir_for(self.root))
 
-    def test_state_root_default_is_xdg(self) -> None:
+    def test_state_root_prefers_runtime_dir(self) -> None:
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/1"}):
+            self.assertEqual(core.state_root(), Path("/run/user/1"))
+
+    def test_state_root_falls_back_to_the_os_tempdir(self) -> None:
+        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}):
+            self.assertEqual(core.state_root(), Path(tempfile.gettempdir()))
+
+    def test_state_root_honors_tmpdir_via_tempfile(self) -> None:
+        systmp = self.root / "systmp"
+        systmp.mkdir()
         with (
-            mock.patch.dict(os.environ, {"XDG_STATE_HOME": ""}),
-            mock.patch.object(Path, "home", return_value=Path("/home/tester")),
+            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}),
+            mock.patch.object(tempfile, "tempdir", None),
+            mock.patch.dict(os.environ, {"TMPDIR": str(systmp)}),
         ):
-            self.assertEqual(core.state_root(), Path("/home/tester/.local/state"))
+            self.assertEqual(core.state_root(), systmp)
 
     def test_find_dir_walks_up_from_cwd(self) -> None:
         child = self.project / "sub" / "dir"

@@ -65,7 +65,7 @@ briefing for the other window:
 
 ```
 agent_type: live on demo/README.md (auto)
-agent briefing: ~/.local/state/agent-type-with-me/<key>/AGENT.md
+agent briefing: /run/user/1000/agent-type-with-me/<key>/AGENT.md
 first call: atm watch
 ```
 
