@@ -229,12 +229,29 @@ right-aligned label with an optional note (`section 5-6: tightening the
 intro`); `{line: 0}` clears it. The region is published in `state.json`
 (`region`, `region_note`).
 
-**A scratch side channel.** A `scratch` op opens a named, read-only
-buffer in the human's nvim — `style: "split"` (side-by-side) or
-`style: "bottom"` (a copen-style bottom split with `winfixheight`), the
-latter being the default. The human keeps cursor and focus (the window
-opens with `enter=false`); an empty text closes it. Content cap 4000 bytes
-(`g:agent_type_max_scratch`). Useful for plans, proposed diffs, questions.
+**Scratch is the answer surface.** The default is that the agent simply
+types into the buffer — no plans, no status panels. When the human's
+request is a *question* (an inline `# agent: where else is this
+referenced?` comment, or `:AgentTypeAsk`), the agent answers in a
+`scratch` buffer instead of editing text: `style: "bottom"` (default, a
+copen-style split) or `style: "split"` (side by side). The human keeps
+cursor and focus (`enter=false`); an empty text closes it; cap 4000 bytes
+(`g:agent_type_max_scratch`).
+
+**Typing animation (view-level).** Writes into the real buffer are applied
+in paced chunks (`g:agent_type_typing_ms` per character, capped by
+`g:agent_type_typing_cap_ms`; `0` disables it) so the human sees the agent
+type instead of text snapping in. One logical op still bumps the revision
+once and gets one response; `state.json`/`buffer.txt` follow the visible
+chunks. Scratch panels, the debug panel and the CLI are never delayed.
+A human keystroke in the claimed region cancels an in-progress chunked
+write immediately — the agent's call fails with `interrupted_by_human` —
+and only `:AgentTypeStop` reverts the section.
+
+**Opt-in debug panel.** `:AgentTypeDebug` toggles a read-only right-hand
+split showing the live protocol traffic: every op the agent sends, every
+answer nvim returns, and your edits/asks — in memory only, nothing on
+disk, closed and absent by default.
 
 **Visual state indicators** (colors, backgrounds, gutters):
 

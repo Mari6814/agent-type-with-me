@@ -86,3 +86,9 @@ end, {
   nargs = "+",
   desc = "Ask the agent to do something with the marked text (no comment inserted)",
 })
+
+-- Toggle an optional debug side panel: what the agent sends and what nvim
+-- answers, live. Off by default; purely for when the human wants to look.
+vim.api.nvim_create_user_command("AgentTypeDebug", function()
+  require("agent_type").debug_toggle()
+end, { desc = "Toggle the agent-type debug side panel (protocol traffic)" })

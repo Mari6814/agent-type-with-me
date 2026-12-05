@@ -31,6 +31,10 @@ function M.ask(prompt)
   return session.ask(prompt)
 end
 
+function M.debug_toggle()
+  return session.debug_toggle()
+end
+
 -- internal, for tests
 M._session = session
 

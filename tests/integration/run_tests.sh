@@ -544,7 +544,90 @@ t_ask() {
 }
 
 # ---------------------------------------------------------------------- main
-SCENARIOS=(t_iso t_start_auto t_type_words t_selection t_stale_nonce t_interrupt t_soft_edit t_review t_ops t_diff t_undo t_stop t_abort_restore t_region t_scratch t_ask t_mcp_live)
+# ------------------------------------------- opt-in debug side panel
+t_debug() {
+  start_nvim atm-t18 demo/README.md -c 'AgentTypeStart auto' || return 1
+  debug_probe() { # write the debug buffer + window count into /state
+    remote atm-t18 ':lua local b=vim.fn.bufnr("agent_type://debug"); local w=0; for _,x in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_buf(x)==b then w=w+1 end end; local f=io.open("/state/debug.txt","w"); if b == -1 then f:write("missing wins="..w) else f:write("wins="..w.."\n"..table.concat(vim.api.nvim_buf_get_lines(b,0,-1,false),"\n")) end; f:close()<CR>'
+    sleep 0.3
+  }
+
+  atm submit insert --text "debugme " >/dev/null
+  debug_probe
+  assert_contains "debug panel is closed by default" "missing" "$(cat "$STATE/debug.txt")"
+
+  remote atm-t18 ':AgentTypeDebug<CR>'
+  sleep 0.4
+  debug_probe
+  local probe
+  probe="$(cat "$STATE/debug.txt")"
+  assert_contains "debug panel opens in a split" "wins=1" "$probe"
+  assert_contains "panel shows the op the agent sent" "insert" "$probe"
+  assert_contains "panel shows the answer nvim returned" "ok (revision" "$probe"
+
+  remote atm-t18 ':AgentTypeDebug<CR>'
+  sleep 0.3
+  debug_probe
+  assert_contains "debug panel toggles off" "wins=0" "$(cat "$STATE/debug.txt")"
+  stop_nvim atm-t18
+}
+
+# ------------------------------------------- configurable typing animation
+t_typing_speed() {
+  now_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'; }
+
+  # animated: 80 ms/char, capped; one logical op = one revision
+  start_nvim atm-t19 demo/README.md -c 'lua vim.g.agent_type_typing_ms = 80' -c 'AgentTypeStart auto' || return 1
+  local rev0 rev1 t0 t1 delta
+  rev0="$(atm status --json | jget revision)"
+  t0="$(now_ms)"
+  atm submit insert --text "abcdefghijklmnopqrst" >/dev/null
+  t1="$(now_ms)"
+  delta=$((t1 - t0))
+  rev1="$(atm status --json | jget revision)"
+  assert_eq "animated write bumps revision once" "$((rev0 + 1))" "$rev1"
+  assert_eq "typing speed published in state" "80" \
+    "$(atm status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["limits"]["typing_ms"])')"
+  if [ "$delta" -ge 400 ]; then
+    pass "typing animation paced the write (${delta}ms)"
+  else
+    fail_test "typing animation too fast: ${delta}ms"
+  fi
+  stop_nvim atm-t19
+
+  # instant: speed 0 disables the animation
+  start_nvim atm-t19b demo/README.md -c 'lua vim.g.agent_type_typing_ms = 0' -c 'AgentTypeStart auto' || return 1
+  t0="$(now_ms)"
+  atm submit insert --text "abcdefghijklmnopqrst" >/dev/null
+  t1="$(now_ms)"
+  delta=$((t1 - t0))
+  if [ "$delta" -le 500 ]; then
+    pass "typing animation disabled (${delta}ms)"
+  else
+    fail_test "instant write too slow: ${delta}ms"
+  fi
+  stop_nvim atm-t19b
+
+  # a human keystroke mid-write stops the animation immediately (failed call)
+  start_nvim atm-t19c demo/README.md -c 'lua vim.g.agent_type_typing_ms = 150' -c 'AgentTypeStart auto' || return 1
+  atm submit move --line 13 --col 21 >/dev/null
+  atm submit insert --text "0123456789abcdefghij" --timeout 10 >"$ART/t19.out" 2>&1 &
+  local sub=$!
+  sleep 0.45
+  remote atm-t19c ':13<CR>'
+  remote atm-t19c 'A'
+  remote atm-t19c ' human interrupt'
+  remote atm-t19c '<Esc>'
+  wait "$sub"
+  local rc=$?
+  assert_eq "mid-write interruption fails the tool call" "1" "$rc"
+  assert_contains "failure names the interruption" "interrupted_by_human" "$(cat "$ART/t19.out")"
+  assert_eq "interruption flag set" "True" "$(atm status --json | jget interrupted)"
+  assert_contains "human text survived" "human interrupt" "$(atm cat)"
+  stop_nvim atm-t19c
+}
+
+SCENARIOS=(t_iso t_start_auto t_type_words t_selection t_stale_nonce t_interrupt t_soft_edit t_review t_ops t_diff t_undo t_stop t_abort_restore t_region t_scratch t_ask t_debug t_typing_speed t_mcp_live)
 for t in "${SCENARIOS[@]}"; do
   say ""
   say "=== $t ==="

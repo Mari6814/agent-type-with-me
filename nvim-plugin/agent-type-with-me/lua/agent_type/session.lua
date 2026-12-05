@@ -59,6 +59,11 @@ local S = {
   region_snapshot = nil,
   scratch = nil,
   human_marks = {},
+  traffic = {},
+  debug = nil,
+  typing_ms = 25,
+  typing_cap_ms = 700,
+  drip = nil,
   pending = nil,
   applying = false,
   interrupted = false,
@@ -427,6 +432,64 @@ scratch_state = function()
   }
 end
 
+-- Optional debug side panel: only opened when the human asks for it. It shows
+-- the protocol traffic — every op the agent sends and every answer nvim
+-- returns — in a read-only right-hand split. Nothing is written to disk.
+local function render_debug()
+  if not S.debug or not S.debug.buf or not api.nvim_buf_is_valid(S.debug.buf) then
+    return
+  end
+  pcall(api.nvim_set_option_value, "modifiable", true, { buf = S.debug.buf })
+  api.nvim_buf_set_lines(S.debug.buf, 0, -1, false, S.traffic)
+  pcall(api.nvim_set_option_value, "modifiable", false, { buf = S.debug.buf })
+end
+
+local function log_traffic(line)
+  S.traffic[#S.traffic + 1] = string.format("%s  %s", os.date("%H:%M:%S"), line)
+  if #S.traffic > 200 then
+    table.remove(S.traffic, 1)
+  end
+  render_debug()
+end
+
+local function debug_win()
+  if not S.debug or not S.debug.buf then
+    return nil
+  end
+  for _, w in ipairs(api.nvim_list_wins()) do
+    if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == S.debug.buf then
+      return w
+    end
+  end
+  return nil
+end
+
+function M.debug_toggle()
+  if not S.active then
+    vim.notify("agent_type: no active session", vim.log.levels.WARN)
+    return false
+  end
+  local w = debug_win()
+  if w then
+    pcall(api.nvim_win_close, w, true)
+    vim.notify("agent_type: debug panel hidden")
+    return true
+  end
+  if not S.debug or not S.debug.buf or not api.nvim_buf_is_valid(S.debug.buf) then
+    local buf = api.nvim_create_buf(false, true)
+    pcall(api.nvim_buf_set_name, buf, "agent_type://debug")
+    S.debug = { buf = buf }
+  end
+  local ok, win = pcall(api.nvim_open_win, S.debug.buf, false, { split = "right" })
+  if ok and win then
+    pcall(api.nvim_win_set_width, win, 64)
+    pcall(api.nvim_set_option_value, "winfixwidth", true, { win = win })
+    S.debug.win = win
+  end
+  render_debug()
+  return true
+end
+
 local function respond(seq, obj, echo)
   obj.seq = seq
   if echo then
@@ -435,6 +498,14 @@ local function respond(seq, obj, echo)
     obj.echo = echo
   end
   util.write_json(string.format("%s/resp-%06d.json", S.dir, seq), obj)
+  log_traffic(
+    string.format(
+      "<- #%d %s",
+      seq,
+      obj.ok and ("ok (revision " .. tostring(obj.revision) .. ")")
+        or ("error: " .. tostring(obj.error))
+    )
+  )
 end
 
 local function prune_responses()
@@ -465,7 +536,111 @@ local function describe_op(op, args)
   return where, preview
 end
 
-local function apply_now(seq, op, args, echo)
+local apply_now -- forward declaration: the typing animation hands it the last chunk
+
+-- Typing animation, part 1: apply one chunk without final bookkeeping (no
+-- revision bump, no nonce rotation, no response). The data stays in sync:
+-- buffer.txt/state.json are refreshed per chunk.
+local function apply_chunk(op, args)
+  S.applying = true
+  local result, err = ops.apply(S.buf, { S.caret[1], S.caret[2] }, op, args, S.limits)
+  S.applying = false
+  if not result then
+    return err
+  end
+  S.caret = result.caret
+  S.tick = api.nvim_buf_get_changedtick(S.buf)
+  write_snapshot()
+  write_state()
+  draw_caret()
+  draw_region()
+  return nil
+end
+
+local function cancel_drip(error_code, detail)
+  local d = S.drip
+  if not d then
+    return
+  end
+  S.drip = nil
+  if d.timer then
+    d.timer:stop()
+    d.timer:close()
+  end
+  if error_code then
+    log_event("reject", string.format("seq=%d op=%s err=%s", d.seq, d.op, error_code))
+    respond(
+      d.seq,
+      { ok = false, error = error_code, detail = detail, revision = S.revision },
+      d.echo
+    )
+    log_traffic(string.format("<- #%d error: %s (write stopped)", d.seq, error_code))
+    write_state()
+  end
+end
+
+local function drip_tick()
+  local d = S.drip
+  if not d then
+    return
+  end
+  local piece = d.text:sub(d.pos, d.pos + d.chunk - 1)
+  d.pos = d.pos + d.chunk
+  local op = d.started and "insert" or d.op
+  local args = d.started and { text = piece } or vim.tbl_extend("force", d.args, { text = piece })
+  if d.pos > #d.text then
+    -- last piece: the normal path performs the final bookkeeping + response
+    S.drip = nil
+    if d.timer then
+      d.timer:stop()
+      d.timer:close()
+    end
+    apply_now(d.seq, op, args, d.echo, true)
+    return
+  end
+  local err = apply_chunk(op, args)
+  d.started = true
+  if err then
+    cancel_drip("internal_error", err)
+    return
+  end
+  d.timer:start(d.interval, 0, vim.schedule_wrap(drip_tick))
+end
+
+apply_now = function(seq, op, args, echo, instant)
+  args = args or {}
+  -- buffer writes are revealed in paced chunks (g:agent_type_typing_ms per
+  -- character, capped) so the human sees the agent type. Scratch panels,
+  -- the debug panel and state.json are never delayed by this.
+  local text = args.text
+  if
+    not instant
+    and S.typing_ms
+    and S.typing_ms > 0
+    and (op == "insert" or op == "insert_at" or op == "replace_line")
+    and type(text) == "string"
+    and #text > 1
+    -- the full op must pass the size limit before we animate it in chunks
+    and #text <= (S.limits.insert_bytes or math.huge)
+  then
+    local speed = S.typing_ms
+    local steps = math.min(#text, math.max(1, math.floor(S.typing_cap_ms / math.max(speed, 1))))
+    local chunk = math.ceil(#text / steps)
+    S.drip = {
+      seq = seq,
+      op = op,
+      args = args,
+      echo = echo,
+      text = text,
+      pos = 1,
+      chunk = chunk,
+      interval = speed * chunk,
+      started = false,
+      timer = uv.new_timer(),
+    }
+    drip_tick()
+    return
+  end
   -- on_lines fires synchronously inside nvim_buf_set_text, so the applying
   -- flag must be up for the whole ops.apply call, not just around caret moves
   S.applying = true
@@ -565,6 +740,8 @@ local function process(seq, req)
     respond(seq, { ok = false, error = "bad_request" }, echo)
     return true
   end
+  local where, preview = describe_op(req.op, req.args or {})
+  log_traffic(string.format("-> #%d %s  %s  %s", seq, req.op, where, preview))
   if req.nonce ~= S.nonce then
     log_event("reject", string.format("seq=%d op=%s err=stale_nonce", seq, req.op))
     respond(seq, {
@@ -581,7 +758,6 @@ local function process(seq, req)
 
   if S.mode == "review" then
     S.pending = { seq = seq, op = req.op, args = req.args or {}, echo = echo }
-    local where, preview = describe_op(req.op, req.args or {})
     local shown = review.open({
       seq = seq,
       op = req.op,
@@ -613,7 +789,7 @@ local function process(seq, req)
 end
 
 function M._poll()
-  if not S.active or S.pending then
+  if not S.active or S.pending or S.drip then
     return
   end
   local names = util.list_dir(S.dir, "req-")
@@ -667,11 +843,15 @@ local function on_lines(_, _, tick, firstline, lastline, new_lastline)
     and last_touched >= S.region[1] - 1
   local touches_caret = caret_row >= firstline and caret_row <= last_touched
   local touched = in_region or touches_caret
-  if touched and S.agent_seen and not S.interrupted then
-    S.interrupted = true
-    log_event("interrupt", "rev=" .. S.revision)
-  end
   if touched then
+    -- typing in the agent's section stops an in-progress write immediately
+    if S.drip then
+      cancel_drip("interrupted_by_human", "you typed in the agent's section; its write was stopped")
+    end
+    if S.agent_seen and not S.interrupted then
+      S.interrupted = true
+      log_event("interrupt", "rev=" .. S.revision)
+    end
     rotate_nonce()
   end
   mark_human_lines(firstline, last_touched)
@@ -683,6 +863,14 @@ local function on_lines(_, _, tick, firstline, lastline, new_lastline)
     "human_edit",
     string.format("rev=%d%s", S.revision, touched and (in_region and " region" or " caret") or "")
   )
+  log_traffic(
+    string.format(
+      "you  edited lines %d-%d%s",
+      firstline + 1,
+      last_touched + 1,
+      touched and "  (interrupted the agent)" or ""
+    )
+  )
   schedule_notify()
 end
 
@@ -693,6 +881,10 @@ local function read_config()
   S.poll_ms = vim.g.agent_type_poll_ms or S.poll_ms
   S.notify_debounce_ms = vim.g.agent_type_notify_debounce_ms or S.notify_debounce_ms
   S.keep_responses = vim.g.agent_type_keep_responses or S.keep_responses
+  -- typing animation: ms per character for writes into the real buffer
+  S.typing_ms = vim.g.agent_type_typing_ms or S.typing_ms
+  S.typing_cap_ms = vim.g.agent_type_typing_cap_ms or S.typing_cap_ms
+  S.limits.typing_ms = S.typing_ms
 end
 
 -- Default session dir: ephemeral by design, matching python/atm_core.py:
@@ -770,7 +962,11 @@ local function write_agent_brief()
     "Declare the section you work on: "
       .. tool
       .. ' submit region --line L --count N --text "what you are doing"',
-    "Plan or ask in a scratch split: " .. tool .. ' submit scratch --style bottom --text "..."',
+    "If the human asks a QUESTION instead of requesting an edit (an inline",
+    'comment like "# agent: where else is this referenced?" or :AgentTypeAsk),',
+    "answer it in a scratch split instead of typing into the buffer:",
+    "    " .. tool .. ' submit scratch --style bottom --text "your answer"',
+    "Otherwise just type the change. Do not post plans or status updates.",
     "If the human types anywhere in the section you declared (or on the",
     "line you are typing), your submit fails with stale_nonce: they take",
     "control back — re-read and continue. Edits outside your section do",
@@ -847,6 +1043,8 @@ function M.start(opts)
   S.region_snapshot = nil
   S.scratch = nil
   S.human_marks = {}
+  S.traffic = {}
+  S.drip = nil
   rotate_nonce()
 
   S.ns = api.nvim_create_namespace("agent_type")
@@ -920,6 +1118,7 @@ function M.start(opts)
   draw_region()
   local tool, session_dir = write_agent_brief()
   log_event("session_start", string.format("mode=%s buf=%s", S.mode, api.nvim_buf_get_name(S.buf)))
+  log_traffic(string.format("session started (%s) on %s", S.mode, api.nvim_buf_get_name(S.buf)))
   log_notification("session_start", { mode = S.mode, buffer = api.nvim_buf_get_name(S.buf) })
   vim.notify(
     string.format(
@@ -938,6 +1137,8 @@ function M.stop(reason, opts)
     return
   end
   opts = opts or {}
+  -- an in-progress typed write must fail cleanly, not hang its caller
+  cancel_drip("session_stopped", "the human stopped the session")
   -- abort semantics: stopping while the agent has a declared section puts
   -- that section back exactly as it was before the agent touched it
   local restored = false
@@ -1021,6 +1222,7 @@ function M.stop(reason, opts)
   util.unlink(dir .. "/AGENT.md")
   log_notification("session_stop", { reason = reason or "ok" })
   log_event("session_stop", reason or "ok")
+  log_traffic(string.format("session stopped (%s)", reason or "ok"))
   util.write_json(dir .. "/state.json", {
     active = false,
     session = S.session,
@@ -1079,7 +1281,8 @@ function M.ask(prompt)
   })
   mark_human_lines(sel[1] - 1, sel[3] - 1)
   log_event("human_request", string.format("lines %d-%d: %s", sel[1], sel[3], prompt))
-  vim.notify(string.format("agent_type: request sent (lines %d-%d)", sel[1], sel[2]))
+  log_traffic(string.format("you  asked (lines %d-%d): %s", sel[1], sel[3], prompt))
+  vim.notify(string.format("agent_type: request sent (lines %d-%d)", sel[1], sel[3]))
   return true
 end
 

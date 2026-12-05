@@ -21,13 +21,14 @@ it does. It never writes the file — saving stays mine (`:w`).
 
 ![showcase](demo/recording.gif)
 
-*You mark the Intro section and ask for a tighter rewrite. The agent
-answers with a plan in a bottom scratch split, declares its working
-section (gutter `»`, shaded lines, "section 5-6: tightening the intro"),
-and types the replacement live across both lines. While it is still
-typing, you mark the Flags section and ask the next change — no
-interruption, the request simply queues. Both land in the buffer; the
-file on disk is untouched. Re-record with `make record`.*
+*You mark the Intro section and ask for a tighter rewrite. The agent just
+types: it declares its working section (gutter `»`, shaded lines,
+"section 5-6: tightening the intro") and the replacement streams live
+across both lines. While it is still typing, you mark the Flags section
+and queue the next edit — no interruption. At the end you ask a
+*question* instead ("where else is the --plain-errors flag referenced?")
+and the agent answers in a scratch panel rather than touching the text.
+The file on disk is untouched. Re-record with `make record`.*
 
 ## What you see while it works
 
@@ -45,8 +46,12 @@ file on disk is untouched. Re-record with `make record`.*
   outside the claimed section only notify it and never block you. An
   interruption never reverts the section; only `:AgentTypeStop` does that
   (`:AgentTypeStop!` keeps the agent's edits).
-- an optional scratch buffer the agent can open as a split or a
-  copen-style bottom popup (plans, diffs it is about to apply, questions)
+- a **scratch panel** the agent opens only to **answer a question** you
+  asked in the buffer (e.g. `# agent: where else is this referenced?`) —
+  it replies there instead of inserting text. Otherwise the agent just
+  types; there are no plans or status panels
+- `:AgentTypeDebug` — **opt-in** side panel with the live protocol traffic:
+  what the agent sends and what nvim answers. Closed and absent by default
 
 If you want the interruption close-up, it is kept out of the README on
 purpose: `demo/interruption.gif` (re-record with `make record-interrupt`).
@@ -80,6 +85,7 @@ running.
 | -------------------------- | ----------------------------------------------- |
 | `:AgentTypeStart [review]` | share this buffer; `review` prompts per edit, `auto` applies directly |
 | `:AgentTypeAsk <prompt>`   | send a request about the **marked text**        |
+| `:AgentTypeDebug`          | toggle the opt-in protocol-traffic side panel   |
 | `:AgentTypeMode auto`      | switch between review/auto                      |
 | `:AgentTypeStatus`         | revision, agent caret, section, scratch         |
 | `:AgentTypeStop`           | end the session (reverts the agent's working section; `!` keeps it) |
@@ -92,10 +98,18 @@ atm status              # live state: revision, nonce, caret, marked text, secti
 atm cat                 # the LIVE buffer (unsaved edits included)
 atm requests            # your mark-and-ask requests
 atm submit region --line 5 --count 3 --text "tightening the intro"
-atm submit scratch --style bottom --text "plan: ..."
+atm submit scratch --style bottom --text "answer: ..."   # reply to a question
 atm type "hello "       # word-sized op at the agent caret
 atm submit apply_diff --file fix.patch
 atm watch               # block until you type or ask something
+```
+
+Tuning the typing animation (buffer view only — scratch, debug and state
+stay instant):
+
+```vim
+let g:agent_type_typing_ms = 25        " ms per character; 0 turns it off
+let g:agent_type_typing_cap_ms = 700   " cap per op so long text does not crawl
 ```
 
 MCP server for agent harnesses (the briefing file prints a ready snippet):
