@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""agent-type-with-me MCP server (stdio transport, stdlib only).
+
+Expose the same collaboration surface as bin/atm to any MCP client:
+
+    {"mcpServers": {"agent-type": {"command": "/path/to/bin/atm-mcp"}}}
+
+Tools:
+    atm_status       live session state (revision, nonce, caret, limits, ...)
+    atm_cat          the LIVE buffer content (unsaved human edits included)
+    atm_type         type TEXT at the agent caret (word-sized, nonce-checked)
+    atm_submit       submit one edit op: move|insert|insert_at|backspace|
+                     delete_line|replace_line|apply_diff
+    atm_watch        block until the human types something (buffered feed)
+
+Failed/rejected edits come back as tool errors (isError), e.g. stale_nonce
+when the human interrupted your writing.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+
+import atm_core as core
+
+SERVER = {"name": "agent-type-with-me", "version": "0.1.0"}
+
+_DIR_SCHEMA = {
+    "type": "string",
+    "description": "optional session dir (default: walk up to .agent-type)",
+}
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "atm_status",
+        "description": "Read the live collaboration state: revision, the current nonce "
+        "(must be carried by every submit), agent caret, human cursor, mode, limits.",
+        "inputSchema": {"type": "object", "properties": {"dir": _DIR_SCHEMA}},
+    },
+    {
+        "name": "atm_cat",
+        "description": "Read the LIVE buffer the human is editing (unsaved edits included).",
+        "inputSchema": {"type": "object", "properties": {"dir": _DIR_SCHEMA}},
+    },
+    {
+        "name": "atm_type",
+        "description": "Type TEXT at the agent caret. Keep it word-sized; large ops are "
+        "rejected. Fails with stale_nonce if the human edited since your last read.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "timeout": {"type": "number", "description": "seconds to wait for nvim"},
+                "dir": _DIR_SCHEMA,
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "atm_submit",
+        "description": "Submit one edit op against the live buffer. Ops: move, region "
+        "(declare the section you are working on — shown highlighted to the human; "
+        "{line: 0} clears), scratch (open a read-only scratch buffer in the human's "
+        "nvim — style split or bottom, copen-like; empty text closes it), "
+        "insert, insert_at, backspace, delete_line, replace_line, "
+        "apply_diff (unified diff, context-verified). Carries the nonce state machine.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "op": {
+                    "type": "string",
+                    "enum": [
+                        "move",
+                        "region",
+                        "scratch",
+                        "insert",
+                        "insert_at",
+                        "backspace",
+                        "delete_line",
+                        "replace_line",
+                        "apply_diff",
+                    ],
+                },
+                "text": {"type": "string"},
+                "style": {"type": "string", "enum": ["split", "bottom"]},
+                "line": {"type": "integer"},
+                "col": {"type": "integer"},
+                "count": {"type": "integer"},
+                "timeout": {"type": "number", "description": "seconds to wait for nvim"},
+                "dir": _DIR_SCHEMA,
+            },
+            "required": ["op"],
+        },
+    },
+    {
+        "name": "atm_watch",
+        "description": "Block until the human edits the buffer (or another session event). "
+        "nvim debounces typing bursts, so one call per pause, not per keystroke.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "after": {"type": "integer", "description": "notification index to wait past"},
+                "timeout": {"type": "number", "description": "seconds to wait (default 10)"},
+                "dir": _DIR_SCHEMA,
+            },
+        },
+    },
+]
+
+
+def _ok(payload: dict[str, Any]) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": json.dumps(payload)}]}
+
+
+def _err(exc: Exception) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps({"ok": False, "kind": type(exc).__name__, "error": str(exc)}),
+            }
+        ],
+        "isError": True,
+    }
+
+
+def _dir_of(args: dict[str, Any]) -> Path:
+    return core.find_dir(args.get("dir"))
+
+
+def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Run one MCP tool call; rejections surface as tool errors upstream."""
+    if name == "atm_status":
+        return _ok(core.load_state(_dir_of(args)))
+    if name == "atm_cat":
+        return _ok({"content": core.read_buffer(_dir_of(args))})
+    if name == "atm_type":
+        return _ok(
+            core.type_text(_dir_of(args), str(args["text"]), timeout=float(args.get("timeout", 15)))
+        )
+    if name == "atm_submit":
+        op_args = {k: args[k] for k in ("text", "line", "col", "count") if k in args}
+        resp = core.submit(
+            _dir_of(args), str(args["op"]), op_args, timeout=float(args.get("timeout", 15))
+        )
+        core.raise_on_reject(resp)
+        return _ok(resp)
+    if name == "atm_watch":
+        after = args.get("after")
+        if after is None:
+            after = core.notification_count(_dir_of(args))
+        return _ok(core.watch(_dir_of(args), int(after), timeout=float(args.get("timeout", 10))))
+    raise KeyError(f"unknown tool: {name}")
+
+
+def handle(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch one JSON-RPC method to its result (KeyError when unknown)."""
+    if method == "initialize":
+        return {
+            "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+            "capabilities": {"tools": {}},
+            "serverInfo": SERVER,
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = str(params.get("name", ""))
+        args = params.get("arguments") or {}
+        try:
+            return call_tool(name, args)
+        except (core.AtmError, KeyError, TypeError, ValueError) as exc:
+            return _err(exc)
+    raise KeyError(f"method not found: {method}")
+
+
+def serve() -> int:
+    """Read newline-delimited JSON-RPC from stdin until EOF; 0 on success."""
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+        method = str(msg.get("method", ""))
+        if method.startswith("notifications/"):
+            continue
+        msg_id = msg.get("id")
+        params = msg.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        try:
+            result = handle(method, params)
+            reply: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
+        except KeyError as exc:
+            reply = {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {"code": -32601, "message": str(exc)},
+            }
+        if msg_id is not None:
+            sys.stdout.write(json.dumps(reply) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(serve())

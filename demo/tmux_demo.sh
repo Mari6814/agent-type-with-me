@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Visual demo: the real nvim TUI runs inside tmux in the sandbox container,
+# the fake agent (host side) types into it through the state machine, and
+# tmux capture-pane records what the human actually sees on screen.
+#
+# The buffer is never saved to disk: this demonstrates agent interaction
+# with the LIVE BUFFER, not the file.
+set -uo pipefail
+
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO"
+
+IMAGE="${ATM_NVIM_IMAGE:-agent-type-nvim:latest}"
+CONTAINER=atm-demo
+STATE="$REPO/tmp/demo-state"
+export ATM_DIR="$STATE"
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  docker build -t "$IMAGE" "$REPO" >/dev/null
+fi
+
+rm -rf "$STATE"
+mkdir -p "$STATE"
+docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+
+cleanup() {
+  docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+echo "== starting the nvim sandbox (tmux inside the container) =="
+docker run -d --name "$CONTAINER" \
+  -v "$REPO:/workspace" \
+  -v "$STATE:/state" \
+  -w /workspace \
+  -u "$(id -u):$(id -g)" \
+  -e HOME=/tmp/atm-home \
+  -e ATM_REPO=/workspace \
+  -e ATM_DIR=/state \
+  -e TERM=xterm-256color \
+  "$IMAGE" sh -c 'tmux -f /dev/null new-session -d -x 190 -y 42 "sh /workspace/demo/tmux_entry.sh"; exec tail -f /dev/null' >/dev/null
+
+die_no_session() {
+  echo "demo failed: no active session in $STATE after 10s" >&2
+  exit 1
+}
+
+# 1) wait until the nvim TUI is up, 2) enable the session, 3) wait for state
+for _ in $(seq 1 100); do
+  if docker exec "$CONTAINER" tmux capture-pane -p -t 0 2>/dev/null | grep -q "demo document"; then
+    break
+  fi
+  sleep 0.1
+done
+docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentTypeStart review' Enter
+for _ in $(seq 1 100); do
+  if bin/atm status >/dev/null 2>&1; then break; fi
+  sleep 0.1
+done
+bin/atm status >/dev/null 2>&1 || die_no_session
+
+capture() { # $1 = label
+  echo ""
+  echo "===== screen: $1 ====="
+  docker exec "$CONTAINER" tmux capture-pane -p -t 0 | sed -e 's/[[:space:]]*$//' | grep -v '^$'
+}
+
+capture "collaboration enabled (review mode), buffer untouched"
+
+echo ""
+echo "== agent asks to insert 'Watch me ' -> review prompt appears =="
+bin/atm submit insert --text "Watch me " --timeout 30 >tmp/demo-submit.out 2>&1 &
+SUBMIT=$!
+sleep 0.8
+capture "the human is asked to confirm the agent's edit"
+
+echo ""
+echo "== the human presses y =="
+docker exec "$CONTAINER" tmux send-keys -t 0 'y'
+wait "$SUBMIT" || {
+  echo "review submit failed:"
+  cat tmp/demo-submit.out
+  exit 1
+}
+sleep 0.5
+capture "edit applied to the live buffer"
+
+echo ""
+echo "== human switches to auto mode; agent streams a sentence word by word =="
+docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentTypeMode auto' Enter
+sleep 0.3
+python3 tests/integration/fake_agent.py \
+  --sentence " typing live into your buffer, one word-sized op at a time." \
+  --goto-line 13 --delay-ms 250 >tmp/demo-agent.out 2>&1 &
+FAKE=$!
+sleep 1.4
+capture "mid-typing: the agent caret (@agent marker) follows the words"
+wait "$FAKE"
+FAKE_RC=$?
+if [ "$FAKE_RC" -ne 0 ]; then
+  echo "fake agent failed (rc=$FAKE_RC):"
+  cat tmp/demo-agent.out
+  exit 1
+fi
+
+echo ""
+echo "== final screen =="
+capture "sentence complete; the @agent caret sits at the end"
+
+echo ""
+echo "== proof the FILE on disk is untouched (agent edits live in the buffer) =="
+if grep -q "typing live into your buffer" demo/README.md; then
+  echo "UNEXPECTED: file changed on disk"
+else
+  echo "demo/README.md on disk still ends with: $(tail -1 demo/README.md)"
+fi
+
+echo ""
+echo "DEMO-DONE"

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Run nvim in the sandbox container (Linux & macOS, Docker Desktop works).
+#
+#   - repo is bind-mounted at /workspace
+#   - config: a ONE-TIME copy of sandbox/init.lua in CONTAINER temp
+#     (XDG_CONFIG_HOME points there for this run only)
+#   - data / state / cache: nvim's XDG defaults INSIDE the container
+#     (ephemeral; gone with --rm)
+#   - the collaboration session dir is the host's
+#       ${ATM_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha(REPO)[:12]>}
+#     bind-mounted at /state, so the host-side atm CLI and the containerized
+#     nvim share the exact same protocol files
+#
+# Any arguments are passed to nvim, e.g.:
+#   bin/nvim-docker nvim --headless demo/README.md --listen /state/nvim.sock
+#   -c 'AgentTypeStart auto'
+set -euo pipefail
+
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="${ATM_NVIM_IMAGE:-agent-type-nvim:latest}"
+CONTAINER="${ATM_CONTAINER:-agent-type-nvim}"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required (bin/atm computes the shared session dir)" >&2
+  exit 1
+fi
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "building $IMAGE ..." >&2
+  docker build -t "$IMAGE" "$REPO" >/dev/null
+fi
+
+# the exact dir the host-side atm CLI will look in for this repo
+if [ -n "${ATM_DIR:-}" ]; then
+  STATE_DIR="$ATM_DIR"
+else
+  STATE_DIR="$("$REPO/bin/atm" state-dir --for "$REPO")"
+fi
+mkdir -p "$STATE_DIR"
+
+TTY_ARGS=()
+if [ -t 0 ] && [ -t 1 ]; then
+  TTY_ARGS=(-it)
+fi
+
+# busybox sh entry: build the one-time config in container temp, then exec
+# nvim with XDG_CONFIG_HOME pointing at it; data/state/cache fall back to
+# their defaults inside the ephemeral container home.
+ENTRY='S="$(mktemp -d "${TMPDIR:-/tmp}/atmcfg.XXXXXX")"
+mkdir -p "$S/nvim" "$HOME"
+cp /workspace/sandbox/init.lua "$S/nvim/init.lua"
+export XDG_CONFIG_HOME="$S"
+cd /workspace
+exec nvim "$@"'
+
+exec docker run --rm \
+  --name "$CONTAINER" \
+  -v "$REPO:/workspace" \
+  -v "$STATE_DIR:/state" \
+  -w /workspace \
+  -u "$(id -u):$(id -g)" \
+  -e HOME=/tmp/atm-home \
+  -e ATM_REPO=/workspace \
+  -e ATM_DIR=/state \
+  -e TERM="${TERM:-xterm-256color}" \
+  "${TTY_ARGS[@]}" \
+  "$IMAGE" sh -c "$ENTRY" _ "$@"

@@ -1,0 +1,5 @@
+# Lua formatting for the nvim plugin (run: stylua nvim-plugin sandbox)
+indent_type = "Spaces"
+indent_width = 2
+column_width = 100
+quote_style = "AutoPreferDouble"

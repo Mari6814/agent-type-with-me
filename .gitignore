@@ -1,0 +1,9 @@
+# test artifacts and local scratch state
+tmp/
+tests/integration/artifacts/
+
+# generated caches
+__pycache__/
+.ruff_cache/
+
+# one-time sandbox configs are created in ${TMPDIR:-/tmp} at launch, never here

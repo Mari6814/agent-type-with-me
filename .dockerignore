@@ -1,0 +1,3 @@
+# local scratch state only; the runtime sandbox config lives in temp
+tmp/
+tests/integration/artifacts/

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Launch a HOST-installed nvim for a collaboration session (Linux & macOS).
+#
+# File placement follows the XDG conventions:
+#   - config: a ONE-TIME copy of sandbox/init.lua in ${TMPDIR:-/tmp},
+#     pointed at by XDG_CONFIG_HOME for this run only, removed afterwards
+#   - data / state / cache: nvim's XDG defaults (~/.local/share/nvim,
+#     ~/.local/state/nvim, ~/.cache/nvim) — untouched, standard locations
+#   - collaboration session dir:
+#       ${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha256(cwd)[:12]>
+#     (the atm CLI computes the identical path; or override with $ATM_DIR)
+#
+#   bin/nvim-isolated nvim demo/README.md -c 'AgentTypeStart auto'
+set -euo pipefail
+
+REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if ! command -v nvim >/dev/null 2>&1; then
+  echo "nvim is not installed on this host — use bin/nvim-docker instead" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "python3 is required (bin/atm uses it)" >&2
+  exit 1
+fi
+
+# one-time configuration lives in temp, per platform TMPDIR or /tmp
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/agent-type-with-me.XXXXXX")"
+mkdir -p "$SANDBOX/nvim"
+cp "$REPO/sandbox/init.lua" "$SANDBOX/nvim/init.lua"
+
+export ATM_REPO="$REPO"
+export XDG_CONFIG_HOME="$SANDBOX"
+# XDG_DATA_HOME / XDG_STATE_HOME / XDG_CACHE_HOME are deliberately left alone:
+# nvim keeps using its standard locations on both Linux and macOS.
+
+cd "$REPO"
+set +e
+nvim "$@"
+RC=$?
+set -e
+rm -rf "$SANDBOX"
+exit "$RC"

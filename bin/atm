@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""atm — the agent-side CLI for agent-type-with-me.
+
+The human runs nvim on a buffer and enables collaboration with
+:AgentTypeStart. This CLI is what the agent in the other window uses to
+read that LIVE buffer and type into it, one small op at a time.
+
+The state machine is enforced on both ends: every submit must carry the
+current nonce from state.json, which rotates on every change (agent op or
+human edit). If the human interrupts your typing, your next submit fails
+with stale_nonce — re-read state (atm status) and continue.
+
+Exit codes: 0 ok, 1 edit rejected/failed, 2 timeout, 3 no active session.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python"))
+
+import atm_core as core
+
+log = logging.getLogger("atm")
+
+OPS = (
+    "move",
+    "region",
+    "scratch",
+    "insert",
+    "insert_at",
+    "backspace",
+    "delete_line",
+    "replace_line",
+    "apply_diff",
+)
+
+
+def _op_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Build the op args dict from the submit flags (--text/--line/...)."""
+    if args.file is not None and args.text is None:
+        args.text = args.file.read_text(encoding="utf-8")
+    out: dict[str, Any] = {}
+    for field in ("text", "style", "line", "col", "count"):
+        value = getattr(args, field, None)
+        if value is not None:
+            out[field] = value
+    return out
+
+
+def _expect(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Build the expect dict from --nonce/--seq (None = read state fresh)."""
+    if args.nonce is None and args.seq is None:
+        return None
+    expect: dict[str, Any] = {}
+    if args.nonce is not None:
+        expect["nonce"] = args.nonce
+    if args.seq is not None:
+        expect["seq"] = args.seq
+    return expect
+
+
+def handle_status(args: argparse.Namespace) -> int:
+    """Print the live session state, including the current nonce."""
+    d = core.find_dir(args.dir)
+    state = core.load_state(d)
+    if args.json:
+        print(json.dumps(state, indent=2))
+    else:
+        cursor = state.get("cursor") or [0, 0]
+        selection = state.get("selection")
+        if selection:
+            sel = f"{selection[0]},{selection[1]} -> {selection[2]},{selection[3]}"
+        else:
+            sel = "(none yet -- mark text with v/V)"
+        print(f"buffer:       {state.get('bufname')} ({state.get('buffer')})")
+        print(f"mode:         {state.get('mode')}")
+        print(f"revision:     {state.get('revision')}")
+        print(f"nonce:        {state.get('nonce')}  (submit this with every op)")
+        print(
+            f"last_seq:     {state.get('last_seq')}  (your next seq: {int(state['last_seq']) + 1})"
+        )
+        print(f"agent caret:  {state.get('caret')}")
+        inter = "yes -- human edited in your line" if state.get("interrupted") else "no"
+        region = state.get("region")
+        if region:
+            note = state.get("region_note") or ""
+            reg = f"{region[0]}-{region[1]}" + (f": {note}" if note else "")
+        else:
+            reg = "(none declared)"
+        scratch = state.get("scratch")
+        if scratch:
+            scr = f"{scratch.get('style')}, {scratch.get('lines')} lines: {scratch.get('preview')}"
+        else:
+            scr = "(none)"
+        print(f"selection:    {sel}")
+        print(f"interrupted:   {inter}")
+        print(f"region:        {reg}")
+        print(f"scratch:       {scr}")
+        print(f"human cursor: {cursor[0]},{cursor[1]}")
+        print(f"lines:        {state.get('lines')}")
+        print(f"limits:       {state.get('limits')}")
+    return 0
+
+
+def handle_cat(args: argparse.Namespace) -> int:
+    """Print the LIVE buffer content (unsaved human edits included)."""
+    d = core.find_dir(args.dir)
+    sys.stdout.write(core.read_buffer(d))
+    return 0
+
+
+def handle_type(args: argparse.Namespace) -> int:
+    """Type TEXT at the agent caret; the response is printed as JSON."""
+    d = core.find_dir(args.dir)
+    resp = core.type_text(d, args.text, timeout=args.timeout)
+    print(json.dumps(resp))
+    return 0
+
+
+def handle_submit(args: argparse.Namespace) -> int:
+    """Submit one edit op; the response is printed as JSON."""
+    d = core.find_dir(args.dir)
+    resp = core.submit(
+        d,
+        args.op,
+        _op_args(args),
+        expect=_expect(args),
+        timeout=args.timeout,
+    )
+    print(json.dumps(resp))
+    return 0 if resp.get("ok") else 1
+
+
+def handle_watch(args: argparse.Namespace) -> int:
+    """Block until the next human notification; print it as JSON."""
+    d = core.find_dir(args.dir)
+    after = args.after if args.after is not None else core.notification_count(d)
+    note = core.watch(d, after, timeout=args.timeout)
+    print(json.dumps(note))
+    return 0
+
+
+def handle_notifications(args: argparse.Namespace) -> int:
+    """Print all notifications with n > --after as JSON lines."""
+    d = core.find_dir(args.dir)
+    for note in core.notifications(d, args.after):
+        print(json.dumps(note))
+    return 0
+
+
+def handle_requests(args: argparse.Namespace) -> int:
+    """Print the human's mark-and-ask requests (JSON lines)."""
+    d = core.find_dir(args.dir)
+    for note in core.notifications(d, args.after):
+        if note.get("kind") == "human_request":
+            print(json.dumps(note))
+    return 0
+
+
+def handle_state_dir(args: argparse.Namespace) -> int:
+    """Print the session dir that belongs to a project path."""
+    target = Path(args.for_dir) if args.for_dir else Path.cwd()
+    print(core.session_dir_for(target))
+    return 0
+
+
+def handle_sessions(_args: argparse.Namespace) -> int:
+    """List active sessions under the XDG state root."""
+    found = [(d, s) for d, s in core.list_sessions() if s.get("active")]
+    if not found:
+        log.warning("no active sessions under %s", core.state_root() / core.APP_DIRNAME)
+        return 0
+    for d, s in found:
+        print(f"{d}  revision={s.get('revision')}  mode={s.get('mode')}  buffer={s.get('buffer')}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the atm argument parser (kept separate for testability)."""
+    parser = argparse.ArgumentParser(
+        prog="atm",
+        description="Collaborate with a human on the buffer they are editing in nvim.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="log diagnostics (what the tool decided and why) to stderr",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("status", help="live session state, incl. the current nonce")
+    p.add_argument(
+        "--dir", type=Path, default=None, help="session dir (default: walk up to .agent-type)"
+    )
+    p.add_argument("--json", action="store_true", help="print the raw state.json")
+    p.set_defaults(func=handle_status)
+
+    p = sub.add_parser("cat", help="print the LIVE buffer content (unsaved edits included)")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.set_defaults(func=handle_cat)
+
+    p = sub.add_parser(
+        "type",
+        help="type TEXT at the agent caret (word-sized ops, nonce-checked)",
+    )
+    p.add_argument("text", help="the text to type (keep it word-sized; large ops are rejected)")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.add_argument(
+        "--timeout", type=float, default=15.0, help="seconds to wait for nvim (default: 15)"
+    )
+    p.set_defaults(func=handle_type)
+
+    p = sub.add_parser("submit", help="submit one edit op (carries the nonce state machine)")
+    p.add_argument("op", choices=OPS, help="operation to apply to the live buffer")
+    p.add_argument("--text", default=None, help="text arg (insert/region note/scratch/apply_diff)")
+    p.add_argument("--file", type=Path, default=None, help="read the text arg from a file")
+    p.add_argument(
+        "--style",
+        default=None,
+        choices=["split", "bottom"],
+        help="scratch display style (default: bottom, copen-like)",
+    )
+    p.add_argument("--line", type=int, default=None, help="1-based line number")
+    p.add_argument("--col", type=int, default=None, help="0-based byte column")
+    p.add_argument("--count", type=int, default=None, help="backspace byte count")
+    p.add_argument("--nonce", default=None, help="current nonce (default: read from state.json)")
+    p.add_argument("--seq", type=int, default=None, help="request number (default: last_seq + 1)")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.add_argument(
+        "--timeout", type=float, default=15.0, help="seconds to wait for nvim (default: 15)"
+    )
+    p.set_defaults(func=handle_submit)
+
+    p = sub.add_parser(
+        "watch",
+        help="wait for the next human notification (nvim buffers typing bursts)",
+    )
+    p.add_argument("--after", type=int, default=None, help="notification index (default: latest)")
+    p.add_argument("--timeout", type=float, default=30.0, help="seconds to wait (0: poll once)")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.set_defaults(func=handle_watch)
+
+    p = sub.add_parser("notifications", help="print all notifications (JSON lines)")
+    p.add_argument("--after", type=int, default=0, help="only notifications with n > after")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.set_defaults(func=handle_notifications)
+
+    p = sub.add_parser(
+        "requests",
+        help="print the human's mark-and-ask requests (:AgentTypeAsk)",
+    )
+    p.add_argument("--after", type=int, default=0, help="only requests with n > after")
+    p.add_argument("--dir", type=Path, default=None, help="session dir")
+    p.set_defaults(func=handle_requests)
+
+    p = sub.add_parser(
+        "state-dir",
+        help="print the session dir for a project path (where :AgentTypeStart puts it)",
+    )
+    p.add_argument("--for", dest="for_dir", default=None, help="project path (default: cwd)")
+    p.set_defaults(func=handle_state_dir)
+
+    p = sub.add_parser(
+        "sessions",
+        help="list active sessions under the XDG state root (find the human's window)",
+    )
+    p.set_defaults(func=handle_sessions)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse arguments and dispatch to the selected subcommand handler."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s: %(message)s",
+    )
+    try:
+        return args.func(args)
+    except core.SubmitTimeoutError:
+        log.exception("timeout waiting for nvim")
+        return core.SubmitTimeoutError.exit_code
+    except core.NoSessionError:
+        log.exception("no active session")
+        return core.NoSessionError.exit_code
+    except core.AtmError:
+        log.exception("edit rejected")
+        return core.AtmError.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

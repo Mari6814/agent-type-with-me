@@ -1,0 +1,48 @@
+# Strictest practical ruff config for the agent-side python (python/, bin/,
+# tests/): select = ALL, with a small DOCUMENTED baseline of structurally
+# required ignores (not per-fix suppressions):
+#   T201 / EM101 / EM102 / TRY003 — the CLI's job is printing results and
+#       raising AtmError with rich, agent-facing messages; these rules forbid
+#       exactly that design (python-cli skill: print() for user-visible
+#       output).
+#   D203/D213, COM812, ISC001 — mutually exclusive docstring/quote rules and
+#       formatter conflicts per ruff's own documentation.
+#   CPY001 — the repository owner has not chosen a license yet; adding
+#       copyright headers to every file would imply one.
+#   INP001 — python/ is a script-library directory on sys.path, not a package.
+target-version = "py39"
+line-length = 100
+
+[lint]
+select = ["ALL"]
+ignore = [
+    "T201",    # print() is the CLI's output channel by design
+    "EM101",   # exception messages are long, agent-facing diagnostics
+    "EM102",
+    "TRY003",  # ditto: messages live at the raise site on purpose
+    "D203",    # incompatible docstring convention pair
+    "D213",
+    "COM812",  # conflicts with the formatter
+    "ISC001",  # conflicts with the formatter
+    "CPY001",  # no license chosen for this repo yet
+    "INP001",  # python/ is a sys.path script dir, not an importable package
+]
+
+[lint.per-file-ignores]
+# bin entry scripts bootstrap sys.path before importing atm_core: imports
+# cannot be at the very top by construction.
+"bin/*" = ["E402", "PLC0415"]
+# tests: stdlib unittest (not pytest) by design — zero dependencies; PT rules
+# assume pytest. Assertions, magic fixtures, subprocess and private-member
+# access are the point of tests (code-quality: test exception).
+"tests/**" = [
+    "PT",      # unittest asserts, not pytest asserts
+    "S101",    # assert statements
+    "S404",
+    "S603",
+    "D",       # test methods are self-describing
+    "PLR2004", # magic fixture values
+    "SLF001",  # driving private helpers is the point of fakes
+    "PLC0415",
+    "E402",
+]
