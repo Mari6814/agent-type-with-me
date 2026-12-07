@@ -65,9 +65,13 @@ tools read them and type into them. Files on disk are never written.
    in the text needs to change, with only a comment: atm_note.
 5. A failed call explains itself: stale_text means the human edited that
    text first (run atm_cat again); interrupted_by_human means they typed
-   inside the text you were writing (re-read and write again).
+   inside the text you were writing (re-read and write again). Reads
+   (atm_changes, atm_cat) wait until your own typing is done.
 
-Never save or write files: saving stays the human's job."""
+This channel is for live back-and-forth in the human's open buffers. You
+can still read any file for context and edit other files as usual; just do
+not write the files open in these buffers behind the human's back — type
+into the buffer instead, and leave saving to the human."""
 
 
 def instructions(binary: str = "atm") -> str:
@@ -215,19 +219,27 @@ def _tool_flags(name: str, args: dict[str, Any]) -> list[str]:
 def _tool_values(name: str, args: dict[str, Any]) -> list[str]:
     """Return the --key value part of a tool call, in the order the CLI accepts."""
     out: list[str] = []
+    tail: list[str] = []
     positional = {"atm_cat": "buffer", "atm_note": "note", "atm_type": "text"}.get(name)
     if positional and positional in args:
-        out.append(str(args[positional]))
+        value = str(args[positional])
+        # a value like "-h" or "--" would be parsed as an option: put it after "--"
+        if value.startswith("-"):
+            tail = ["--", value]
+        else:
+            out.append(value)
     for key in ("buffer", "expect", "text", "note"):
         if key in args and key != positional:
-            out += ["--" + key, str(args[key])]
+            value = str(args[key])
+            # "--key=-x" keeps a dash-led value from being read as an option
+            out += [f"--{key}={value}"] if value.startswith("-") else ["--" + key, value]
     for key in ("after",):
         if key in args:
             out += ["--" + key, str(int(args[key]))]
     for key in ("timeout", "dir"):
         if key in args:
             out += ["--" + key, str(args[key])]
-    return out
+    return out + tail
 
 
 def build_argv(name: str, args: dict[str, Any]) -> list[str]:
@@ -252,7 +264,10 @@ def run_cli(cli_main: Callable[[list[str] | None], int], argv: list[str]) -> tup
     """Run `atm <argv>` in-process; return its exit code and everything it printed."""
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err), _diagnostics(err):
-        code = cli_main(argv)
+        try:
+            code = cli_main(argv)
+        except SystemExit as exc:  # argparse: a bad call must not end the server
+            code = exc.code if isinstance(exc.code, int) else 2
     text = out.getvalue()
     if err.getvalue():
         text += ("\n" if text else "") + err.getvalue()

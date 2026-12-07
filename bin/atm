@@ -74,6 +74,8 @@ def handle_status(args: argparse.Namespace) -> int:
     caret = state.get("caret")
     print(f"revision:      {state.get('revision')}")
     where = f"buffer {caret['buf']}, line {caret['lnum']}" if caret else "(nothing typed yet)"
+    if state.get("writing"):
+        where += " (typing now)"
     print(f"agent typing:  {where}")
     print("buffers:")
     for line in _buffer_lines(state):
@@ -106,6 +108,7 @@ def handle_buffers(args: argparse.Namespace) -> int:
 def handle_cat(args: argparse.Namespace) -> int:
     """Print the live text of one buffer, or of every buffer with headers."""
     d = core.find_dir(args.dir)
+    core.wait_idle(d)  # read the finished text, not a write half typed
     state = core.load_state(d)
     unread = core.changes(d)
     if args.buffer is not None:
@@ -156,6 +159,7 @@ def handle_type(args: argparse.Namespace) -> int:
 def handle_changes(args: argparse.Namespace) -> int:
     """Print the human's unread changes as JSON lines; they count as read now."""
     d = core.find_dir(args.dir)
+    core.wait_idle(d)  # read the finished text, not a write half typed
     found = core.changes(d, include_read=args.all)
     for ch in found:
         print(json.dumps(ch))

@@ -232,7 +232,7 @@ when none is running.
 Host-side unit tests (`python3 -m unittest discover -s tests/unit`) cover
 the CLI and protocol logic against a fake plugin: project keys and session
 discovery (git root, fallback to the single active session), buffer name
-resolution, nonce and seq staleness, timeouts, the event feed, the change
+resolution, request order, timeouts, waiting for the agent's typing, the event feed, the change
 ledger and `read`, `note`, notes on push/type, every command's exit codes,
 `install-mcp` merging (fresh root, preserved servers, idempotency, root
 opencode.json untouched), and the MCP handshake, tool list and failed
@@ -249,10 +249,10 @@ Files under the session dir
 (`${ATM_DIR:-${TMPDIR:-/tmp}/type-with-me/<project>-<hash>}`):
 
 ```
-state.json           live state: revision, nonce, last_seq, buffers, caret, changes_unread, note, ...
+state.json           live state: revision, writing, buffers, caret, changes_unread, note, ...
 buffers/<nr>.txt     exact text of each shared buffer (unsaved edits too)
-req-%06d.json        agent request  {seq, nonce, op, args, echo}
-resp-%06d.json       nvim response  {seq, echo, ok, revision?, error?, detail?}
+req-<id>.json        agent request  {op, args}   (id = time + random: sorts by arrival)
+resp-<id>.json       nvim response  {ok, revision?, error?, detail?}
 notifications.jsonl  human feed: human_edit, human_ask, session_start, session_stop
 changes.json         [{id, buffer, first, last, text, prompt?, unread, version, at, read_at?}]
 events.log           audit log of every applied/rejected write and state change
@@ -260,18 +260,18 @@ AGENT.md             the briefing for the agent
 ```
 
 - Ops: `push {expect, text, buf?, note?}`, `type {text, buf?, note?}`,
-  `note {note}`, `read {changes: [{id, version}]}`. Only `push` and `type`
-  need the current nonce: a note or a read changes no text.
-- A request carries the current nonce and a random `echo` id; the CLI reads
-  and attaches both for the agent, and a response only counts for the
-  request whose echo it copies. A request prepared before a human edit
-  (nonce rotated) is refused with `stale_nonce`.
+  `note {note}`, `read {changes: [{id, version}]}`.
+- No request numbers, no nonces: each request is a file named by its arrival
+  time, nvim answers them one at a time in that order, and holds the rest
+  while a write is being typed (`writing` in state.json). The quoted text is
+  the only check a write needs. Reads (`changes`, `cat`) first wait until
+  the agent's own typing is done.
 - Every debounced human edit burst becomes a change (merged with overlapping
   unread ones); `atm changes` lists the unread ones with their text and
   reads them, which clears their dots. Nothing is ever closed.
 - Error codes a failed call names: `stale_text`, `ambiguous_text`,
   `interrupted_by_human`, `no_such_buffer`, `buffer_required`, `no_position`, `too_large`,
-  `bad_arg_*`, `stale_nonce`, `stale_seq`, `session_stopped`.
+  `bad_arg_*`, `session_stopped`.
 - Size caps: 4000 bytes per push (`--expect` and `--text`), 200 per
   `type`, 80 per `--note`, 4000 per stored change text (`g:agent_type_*`
   overrides).

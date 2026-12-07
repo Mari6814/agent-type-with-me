@@ -10,10 +10,10 @@ where root is the git work tree containing the directory, or the directory
 itself outside a repository. When no session exists there, the single active
 session anywhere under type-with-me/ is used instead.
 
-    state.json           -> {active, buffers: [{nr, name, ...}], revision, nonce, ...}
+    state.json           -> {active, buffers: [{nr, name, ...}], revision, writing, ...}
     buffers/<nr>.txt     -> live text of each shared buffer (unsaved edits too)
-    req-%06d.json        <- {seq, nonce, op, args, echo}   (one in flight at a time)
-    resp-%06d.json       -> {seq, echo, ok, revision?, error?, detail?}
+    req-<id>.json        <- {op, args}   (answered in arrival order: ids sort by time)
+    resp-<id>.json       -> {ok, revision?, error?, detail?}
     notifications.jsonl  -> human events: edits, asks, session
     changes.json         -> [{id, buffer, first, last, text, prompt?, unread, version}]
 
@@ -23,9 +23,9 @@ Ops (text is the address; the agent never sends a position):
     note    {note}                        a comment for the human, nothing typed
     read    {changes: [{id, version}]}    the agent read these (their dots go)
 
-A request carries the CURRENT nonce (read here for the agent) and a random
-`echo` id that the response must copy, so a response can only ever be matched
-to the request that caused it.
+The quoted text is the only check a write needs: if the human changed it
+since the agent read it, the quote no longer matches (stale_text). Reads wait
+until the agent's own typing is done, so they always see the finished text.
 """
 
 from __future__ import annotations
@@ -222,53 +222,41 @@ def submit(
     op: str,
     args: dict[str, Any] | None = None,
     *,
-    expect: dict[str, Any] | None = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Submit one op and wait for nvim's response.
+    """Hand one op to nvim and wait for its answer.
 
-    `expect` is what the caller believes the current state to be:
-    {"nonce": ...} and/or {"seq": ...}. An explicit nonce is checked
-    immediately, so an interrupted agent fails fast instead of writing a
-    doomed request. Without `expect`, the current state is read fresh.
+    nvim answers requests in the order they arrived, one at a time, and
+    holds the rest while a write is being typed.
     """
-    state = load_state(d)
-    if expect is None:
-        expect = {}
-    nonce = expect.get("nonce")
-    if nonce is None:
-        nonce = state["nonce"]
-    elif nonce != state["nonce"]:
-        raise AtmError(
-            "edit rejected: stale_nonce — the buffer changed since this nonce "
-            "was read; re-read state before submitting again"
-        )
-    seq = expect.get("seq")
-    if seq is None:
-        seq = int(state["last_seq"]) + 1
-    echo = secrets.token_hex(8)
-    req = {"seq": seq, "nonce": nonce, "op": op, "args": args or {}, "echo": echo}
-    _atomic_write(d / f"req-{seq:06d}.json", json.dumps(req))
-    resp = _wait_response(d, seq, echo, timeout)
-    # consume our receipt so a later replay of this seq cannot confuse anyone
-    (d / f"resp-{seq:06d}.json").unlink(missing_ok=True)
-    return resp
-
-
-def _wait_response(d: Path, seq: int, echo: str, timeout: float) -> dict[str, Any]:
-    resp_path = d / f"resp-{seq:06d}.json"
+    load_state(d)  # fails fast when no session is running
+    rid = f"{time.time_ns():020d}-{secrets.token_hex(4)}"
+    _atomic_write(d / f"req-{rid}.json", json.dumps({"op": op, "args": args or {}}))
+    resp_path = d / f"resp-{rid}.json"
     deadline = time.monotonic() + timeout
-    while True:
+    while time.monotonic() < deadline:
         if resp_path.is_file():
-            resp = json.loads(resp_path.read_text(encoding="utf-8"))
-            if resp.get("seq") == seq and resp.get("echo") == echo:
+            try:
+                resp = json.loads(resp_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                resp = None  # still being written
+            if isinstance(resp, dict):
+                resp_path.unlink(missing_ok=True)
                 return resp
-        if time.monotonic() >= deadline:
-            raise SubmitTimeoutError(
-                f"no response for seq {seq} within {timeout}s "
-                "(is nvim running? is review mode waiting for the human?)"
-            )
         time.sleep(0.02)
+    (d / f"req-{rid}.json").unlink(missing_ok=True)  # never applied late
+    raise SubmitTimeoutError(
+        f"nvim did not answer {op} within {timeout}s (is nvim running and responsive?)"
+    )
+
+
+def wait_idle(d: Path, timeout: float = 60.0) -> None:
+    """Wait until the agent is not typing, so a read sees the finished text."""
+    deadline = time.monotonic() + timeout
+    while load_state(d).get("writing"):
+        if time.monotonic() >= deadline:
+            raise SubmitTimeoutError(f"still typing after {timeout}s")
+        time.sleep(0.05)
 
 
 def push(
@@ -328,7 +316,7 @@ def changes(d: Path, *, include_read: bool = False) -> list[dict[str, Any]]:
     return [c for c in out if include_read or c.get("unread")]
 
 
-def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
+def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float = 15.0) -> None:
     """Tell nvim the agent read these changes, so their dots go.
 
     Best effort: the agent has the text either way, so a session that does

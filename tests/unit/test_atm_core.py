@@ -59,49 +59,24 @@ class FakePlugin:
         if not self.ready.wait(timeout=5):
             raise RuntimeError("fake plugin thread failed to start")
 
-    def _respond(self, seq: int, obj: dict[str, Any], echo: str | None = None) -> None:
-        obj["seq"] = seq
-        if echo:
-            obj["echo"] = echo
-        write_json(self.d / f"resp-{seq:06d}.json", obj)
-
     def _run(self) -> None:
-        state = core.load_state(self.d)
+        revision = 0
         self.ready.set()
         while not self.stop.is_set():
             for name in sorted(p.name for p in self.d.iterdir()):
-                if not name.startswith("req-") or name.endswith(".tmp"):
+                if not (name.startswith("req-") and name.endswith(".json")):
                     continue
-                seq = int(name[4:10])
+                rid = name[len("req-") : -len(".json")]
                 req = json.loads((self.d / name).read_text(encoding="utf-8"))
-                echo = req.get("echo")
                 self.reqs.append(req)
                 (self.d / name).unlink()
-                if seq <= int(state["last_seq"]):
-                    self._respond(
-                        seq,
-                        {"ok": False, "error": "stale_seq", "revision": state["revision"]},
-                        echo,
-                    )
-                    continue
-                if req.get("nonce") != state["nonce"]:
-                    self._respond(
-                        seq,
-                        {"ok": False, "error": "stale_nonce", "revision": state["revision"]},
-                        echo,
-                    )
-                    continue
                 if self.reject_next:
-                    self._respond(seq, {"ok": False, "error": self.reject_next}, echo)
+                    resp: dict[str, Any] = {"ok": False, "error": self.reject_next}
                     self.reject_next = None
-                    continue
-                state["revision"] += 1
-                state["nonce"] = "f" * 16
-                state["last_seq"] = seq
-                write_json(self.d / "state.json", state)
-                self._respond(
-                    seq, {"ok": True, "revision": state["revision"], "nonce": state["nonce"]}, echo
-                )
+                else:
+                    revision += 1
+                    resp = {"ok": True, "revision": revision}
+                write_json(self.d / f"resp-{rid}.json", resp)
             time.sleep(0.01)
 
     def close(self) -> None:
@@ -136,8 +111,6 @@ class EnvIsolatedTestCase(unittest.TestCase):
             {
                 "active": True,
                 "revision": 0,
-                "nonce": "a" * 16,
-                "last_seq": 0,
                 "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
             },
         )
@@ -268,43 +241,17 @@ class TestSubmit(EnvIsolatedTestCase):
         finally:
             plugin.close()
         self.assertTrue(resp["ok"])
-        req = plugin.reqs[0]
-        self.assertEqual(req["op"], "type")
-        self.assertEqual(req["args"], {"text": "x "})
-        self.assertEqual(req["nonce"], "a" * 16)
-        self.assertEqual(req["echo"], resp["echo"])
-        self.assertFalse((self.session_dir / "resp-000001.json").exists())
+        self.assertEqual(plugin.reqs, [{"op": "type", "args": {"text": "x "}}])
+        self.assertEqual(list(self.session_dir.glob("resp-*")), [])
 
-    def test_submit_stale_nonce_fails_fast_without_writing(self) -> None:
+    def test_requests_are_answered_in_the_order_they_came(self) -> None:
         plugin = FakePlugin(self.session_dir)
         try:
-            with self.assertRaisesRegex(core.AtmError, "stale_nonce"):
-                core.submit(self.session_dir, "type", {"text": "x "}, expect={"nonce": "0" * 16})
+            for word in ("one ", "two ", "three "):
+                core.submit(self.session_dir, "type", {"text": word})
         finally:
             plugin.close()
-        self.assertEqual(plugin.reqs, [])
-
-    def test_plugin_side_rejects_stale_nonce(self) -> None:
-        plugin = FakePlugin(self.session_dir)
-        try:
-            resp = core.submit(self.session_dir, "type", {"text": "x "}, expect={"seq": 1})
-            state = core.load_state(self.session_dir)
-            core._atomic_write(
-                self.session_dir / "req-000002.json",
-                json.dumps({"seq": 2, "nonce": "0" * 16, "op": "type", "args": {}, "echo": "e"}),
-            )
-            deadline = time.monotonic() + 5
-            while (
-                not (self.session_dir / "resp-000002.json").is_file()
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.01)
-        finally:
-            plugin.close()
-        self.assertTrue(resp["ok"])
-        stale = json.loads((self.session_dir / "resp-000002.json").read_text(encoding="utf-8"))
-        self.assertEqual(stale["error"], "stale_nonce")
-        self.assertEqual(state["last_seq"], 1)
+        self.assertEqual([r["args"]["text"] for r in plugin.reqs], ["one ", "two ", "three "])
 
     def test_rejected_response_raises(self) -> None:
         plugin = FakePlugin(self.session_dir, reject_next="stale_text")
@@ -314,19 +261,27 @@ class TestSubmit(EnvIsolatedTestCase):
         finally:
             plugin.close()
 
-    def test_submit_timeout(self) -> None:
+    def test_submit_timeout_takes_the_request_back(self) -> None:
         with self.assertRaises(core.SubmitTimeoutError):
             core.submit(self.session_dir, "type", {"text": "x "}, timeout=0.1)
+        self.assertEqual(list(self.session_dir.glob("req-*")), [])
 
-    def test_replayed_seq_is_refused_by_the_plugin(self) -> None:
-        plugin = FakePlugin(self.session_dir)
-        try:
-            core.submit(self.session_dir, "type", {"text": "x "}, expect={"seq": 1})
-            resp = core.submit(self.session_dir, "type", {"text": "y "}, expect={"seq": 1})
-        finally:
-            plugin.close()
-        self.assertFalse(resp["ok"])
-        self.assertEqual(resp["error"], "stale_seq")
+    def test_wait_idle_waits_for_the_agents_typing(self) -> None:
+        state_path = self.session_dir / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        write_json(state_path, {**state, "writing": True})
+
+        def finish() -> None:
+            time.sleep(0.2)
+            write_json(state_path, {**state, "writing": False})
+
+        threading.Thread(target=finish, daemon=True).start()
+        started = time.monotonic()
+        core.wait_idle(self.session_dir, timeout=5)
+        self.assertGreaterEqual(time.monotonic() - started, 0.15)
+        write_json(state_path, {**state, "writing": True})
+        with self.assertRaises(core.SubmitTimeoutError):
+            core.wait_idle(self.session_dir, timeout=0.1)
 
 
 class TestWrites(EnvIsolatedTestCase):
@@ -859,6 +814,11 @@ class TestMcp(unittest.TestCase):
             mcp.build_argv("atm_type", {"text": "more ", "note": "why"}),
             ["type", "more ", "--note", "why"],
         )
+        # dash-led values must not be read as options
+        self.assertEqual(
+            mcp.build_argv("atm_type", {"text": "-h", "note": "-n"}),
+            ["type", "--note=-n", "--", "-h"],
+        )
         with self.assertRaises(KeyError):
             mcp.build_argv("atm_nope", {})
 
@@ -871,8 +831,6 @@ class TestMcp(unittest.TestCase):
                 {
                     "active": True,
                     "revision": 0,
-                    "nonce": "a" * 16,
-                    "last_seq": 0,
                     "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
                 },
             )

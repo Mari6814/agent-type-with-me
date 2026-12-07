@@ -2,10 +2,10 @@
 --
 -- Files under the session dir ($ATM_DIR or
 -- ${TMPDIR:-/tmp}/type-with-me/<project key>, see util.default_dir):
---   state.json           live state (buffers, revision, nonce, ...)
+--   state.json           live state (buffers, revision, writing, ...)
 --   buffers/<nr>.txt     exact snapshot of each shared buffer, unsaved edits too
---   req-%06d.json        agent request written by the CLI  {seq, nonce, op, args, echo}
---   resp-%06d.json       plugin response: ok, or an error the agent must handle
+--   req-<id>.json        what the agent asks for  {op, args}; answered in arrival order
+--   resp-<id>.json       nvim's answer: ok, or an error the agent must handle
 --   notifications.jsonl  feed of human events (debounced edits, asks, session)
 --   changes.json         the human's changes, and whether the agent read them yet
 --   events.log           audit log of every applied/rejected write
@@ -27,8 +27,8 @@
 -- human types inside that block, its text no longer equals what the agent
 -- typed: the write stops and is undone, and the human's keystrokes stay.
 --
--- A write must carry the CURRENT nonce (the CLI reads it for the agent), so a
--- write prepared before a human edit is refused with `stale_nonce`.
+-- The quoted text is the only check a write needs: if the human changed it
+-- since the agent read it, the quote no longer matches (`stale_text`).
 
 local util = require("agent_type.util")
 local ops = require("agent_type.ops")
@@ -43,8 +43,6 @@ local S = {
   dir = nil,
   session = nil,
   revision = 0,
-  nonce = nil,
-  last_seq = 0,
   caret = nil, -- {buf, lnum, col}: where the agent types next
   buffers = {}, -- [bufnr] = true for every shared buffer
   ticks = {}, -- [bufnr] = changedtick right after the plugin's own change
@@ -94,14 +92,8 @@ local function flash_note(text)
   api.nvim_echo({ { "agent: " .. text, "Comment" } }, true, {})
 end
 
-local function respond(seq, obj, echo)
-  obj.seq = seq
-  if echo then
-    -- request id: lets the CLI match this response to ITS request and never
-    -- confuse it with an older response file for the same seq
-    obj.echo = echo
-  end
-  util.write_json(string.format("%s/resp-%06d.json", S.dir, seq), obj)
+local function respond(id, obj)
+  util.write_json(string.format("%s/resp-%s.json", S.dir, id), obj)
 end
 
 local function prune_responses()
@@ -183,8 +175,7 @@ local function state_obj()
     active = true,
     session = S.session,
     revision = S.revision,
-    nonce = S.nonce,
-    last_seq = S.last_seq,
+    writing = S.drip ~= nil, -- the agent is typing: reads wait for it
     buffers = buffers,
     caret = caret,
     interrupted = S.interrupted,
@@ -203,10 +194,6 @@ local function write_state()
   util.write_json(S.dir .. "/state.json", state_obj())
 end
 
-local function rotate_nonce()
-  S.nonce = util.nonce()
-end
-
 -- ------------------------------------------------------- human notifications
 
 local function log_notification(kind, obj)
@@ -216,7 +203,6 @@ local function log_notification(kind, obj)
   obj.kind = kind
   obj.at = util.now()
   obj.revision = S.revision
-  obj.nonce = S.nonce
   util.append_line(S.dir .. "/notifications.jsonl", vim.json.encode(obj))
   return obj
 end
@@ -412,6 +398,10 @@ upsert_change = function(buf, first, last)
   end
   if target then
     for _, ch in ipairs(drop) do
+      -- a merged-away change keeps its :AgentType prompt on the target
+      if ch.prompt then
+        target.prompt = target.prompt and (target.prompt .. "\n" .. ch.prompt) or ch.prompt
+      end
       pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, ch.left)
       pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, ch.right)
       unmark_change(ch)
@@ -437,7 +427,11 @@ upsert_change = function(buf, first, last)
     }
     S.changes[#S.changes + 1] = target
     if #S.changes > 200 then
-      table.remove(S.changes, 1)
+      -- the oldest change goes: its dots and anchors with it
+      local old = table.remove(S.changes, 1)
+      unmark_change(old)
+      pcall(api.nvim_buf_del_extmark, old.buf, S.anchor_ns, old.left)
+      pcall(api.nvim_buf_del_extmark, old.buf, S.anchor_ns, old.right)
     end
   end
   target.first = lo
@@ -643,7 +637,6 @@ local function finish_write(d)
   S.drip = nil
   stop_timer(d)
   S.revision = S.revision + 1
-  rotate_nonce()
   if S.interrupted then
     S.interrupted = false
     log_event("resume", "rev=" .. S.revision)
@@ -651,18 +644,17 @@ local function finish_write(d)
   write_snapshot(d.buf)
   write_state()
   redraw()
-  log_event(d.op, string.format("seq=%d rev=%d buf=%d", d.seq, S.revision, d.buf))
+  log_event(d.op, string.format("id=%s rev=%d buf=%d", d.id, S.revision, d.buf))
   local caret = nil
   if S.caret then
     caret = { buf = S.caret.buf, lnum = S.caret.lnum, col = S.caret.col }
   end
-  respond(d.seq, {
+  respond(d.id, {
     ok = true,
     revision = S.revision,
-    nonce = S.nonce,
     buffer = buffer_obj(d.buf),
     caret = caret,
-  }, d.echo)
+  })
 end
 
 -- Stop an in-flight write with a failed call; `undo` puts the buffer back.
@@ -677,11 +669,10 @@ local function stop_write(d, code, detail, undo)
     reverted = undo_write(d)
   end
   local suffix = reverted and " (undone)" or ""
-  log_event("reject", string.format("seq=%d op=%s err=%s%s", d.seq, d.op, code, suffix))
+  log_event("reject", string.format("id=%s op=%s err=%s%s", d.id, d.op, code, suffix))
   respond(
-    d.seq,
-    { ok = false, error = code, detail = detail, reverted = reverted, revision = S.revision },
-    d.echo
+    d.id,
+    { ok = false, error = code, detail = detail, reverted = reverted, revision = S.revision }
   )
   write_snapshot(d.buf)
   write_state()
@@ -749,6 +740,7 @@ local function start_write(d)
   d.interval = duration / steps
   d.timer = uv.new_timer()
   S.drip = d
+  write_state() -- writing = true: reads wait until this write is done
   redraw()
   drip_tick()
 end
@@ -772,7 +764,7 @@ end
 
 -- push: the expected text must be in the buffer exactly once; it is removed
 -- at once, then the new text is typed in its place.
-local function begin_push(seq, echo, args)
+local function begin_push(id, args)
   local buf, err, detail = resolve_buffer(args.buf)
   if not buf then
     return nil, err, detail
@@ -815,8 +807,7 @@ local function begin_push(seq, echo, args)
   local right = api.nvim_buf_set_extmark(buf, S.anchor_ns, sp[1], sp[2], {})
   S.caret = { buf = buf, lnum = sp[1] + 1, col = sp[2] }
   start_write({
-    seq = seq,
-    echo = echo,
+    id = id,
     op = "push",
     buf = buf,
     text = args.text,
@@ -830,7 +821,7 @@ local function begin_push(seq, echo, args)
 end
 
 -- type: keep typing word-sized pieces where the last write ended.
-local function begin_type(seq, echo, args)
+local function begin_type(id, args)
   if type(args.text) ~= "string" or args.text == "" then
     return nil, "bad_arg_text", "pass the words to type"
   end
@@ -843,7 +834,14 @@ local function begin_type(seq, echo, args)
   if err then
     return nil, err, detail
   end
-  local buf, err2, detail2 = resolve_buffer(args.buf)
+  -- type continues the last write: without --buffer that is the caret's
+  -- buffer, not the one the human happened to change last
+  local buf, err2, detail2
+  if args.buf == nil and S.caret and S.buffers[S.caret.buf] then
+    buf = S.caret.buf
+  else
+    buf, err2, detail2 = resolve_buffer(args.buf)
+  end
   if not buf then
     return nil, err2, detail2
   end
@@ -856,8 +854,7 @@ local function begin_type(seq, echo, args)
   local left = api.nvim_buf_set_extmark(buf, S.anchor_ns, lnum - 1, col, { right_gravity = false })
   local right = api.nvim_buf_set_extmark(buf, S.anchor_ns, lnum - 1, col, {})
   start_write({
-    seq = seq,
-    echo = echo,
+    id = id,
     op = "type",
     buf = buf,
     text = args.text,
@@ -871,7 +868,7 @@ end
 
 -- note: a comment for the human and nothing else — an answer that needs no
 -- change to the text.
-local function apply_note(seq, echo, args)
+local function apply_note(id, args)
   if type(args.note) ~= "string" or args.note == "" then
     return nil, "bad_arg_note", "pass the comment with --note"
   end
@@ -881,13 +878,13 @@ local function apply_note(seq, echo, args)
   end
   flash_note(args.note)
   write_state()
-  respond(seq, { ok = true, revision = S.revision, nonce = S.nonce }, echo)
+  respond(id, { ok = true, revision = S.revision })
   return true
 end
 
 -- read: the agent has read these changes, so their dots go. A change the
 -- human typed into after the agent read it has a newer version and stays.
-local function apply_read(seq, echo, args)
+local function apply_read(id, args)
   local read = 0
   for _, r in ipairs(type(args.changes) == "table" and args.changes or {}) do
     for _, ch in ipairs(S.changes) do
@@ -900,55 +897,42 @@ local function apply_read(seq, echo, args)
     write_changes()
     write_state()
   end
-  respond(seq, { ok = true, read = read, changes_unread = count_unread_changes() }, echo)
+  respond(id, { ok = true, read = read, changes_unread = count_unread_changes() })
   return true
 end
 
 -- -> true when the op was applied, else nil, error_code, detail
-local function apply_request(seq, echo, op, args)
+local function apply_request(id, op, args)
   if op == "push" then
-    return begin_push(seq, echo, args)
+    return begin_push(id, args)
   end
   if op == "type" then
-    return begin_type(seq, echo, args)
+    return begin_type(id, args)
   end
   if op == "note" then
-    return apply_note(seq, echo, args)
+    return apply_note(id, args)
   end
   if op == "read" then
-    return apply_read(seq, echo, args)
+    return apply_read(id, args)
   end
   return nil, "unknown_op", "ops are push, type, note and read"
 end
 
-local function process(seq, req)
-  local echo = type(req) == "table" and req.echo or nil
+local function process(id, req)
   if type(req) ~= "table" or type(req.op) ~= "string" then
-    respond(seq, { ok = false, error = "bad_request" }, echo)
-    return true
+    respond(id, { ok = false, error = "bad_request" })
+    return
   end
   local function reject(err, detail)
-    log_event("reject", string.format("seq=%d op=%s err=%s", seq, req.op, err))
-    respond(seq, { ok = false, error = err, detail = detail, revision = S.revision }, echo)
+    log_event("reject", string.format("id=%s op=%s err=%s", id, req.op, err))
+    respond(id, { ok = false, error = err, detail = detail, revision = S.revision })
     write_state()
   end
   local args = type(req.args) == "table" and req.args or {}
-  -- only writes need the current nonce: a note or a read changes no text
-  local writes = req.op == "push" or req.op == "type"
-  if writes and req.nonce ~= S.nonce then
-    reject("stale_nonce", "the buffer changed since this request was prepared; re-read state")
-    return true
-  end
-  S.last_seq = seq
-  if not writes and req.op ~= "note" and req.op ~= "read" then
-    reject("unknown_op", "ops are push, type, note and read")
-    return true
-  end
-
   -- defensive: a plugin bug must surface as a failed tool call, never a hang
-  local ok, applied, err, detail = pcall(apply_request, seq, echo, req.op, args)
+  local ok, applied, err, detail = pcall(apply_request, id, req.op, args)
   if not ok then
-    if S.drip and S.drip.seq == seq then
+    if S.drip and S.drip.id == id then
       -- the write had started: drop it so the next request is not blocked
       stop_timer(S.drip)
       S.drip = nil
@@ -957,29 +941,22 @@ local function process(seq, req)
   elseif not applied then
     reject(err, detail)
   end
-  return true
 end
 
+-- Answer the agent's requests one at a time, in the order they arrived (the
+-- CLI names them by time). While a write is being typed the rest waits.
 function M._poll()
   if not S.active or S.drip then
     return
   end
-  local names = util.list_dir(S.dir, "req-")
-  if not names then
-    return
-  end
-  for _, name in ipairs(names) do
-    local seq = tonumber(name:match("^req%-(%d+)%.json$"))
-    if seq then
+  for _, name in ipairs(util.list_dir(S.dir, "req-") or {}) do
+    local id = name:match("^req%-(.+)%.json$")
+    if id then
       local path = S.dir .. "/" .. name
       local req = util.read_json(path)
       util.unlink(path)
-      if seq <= S.last_seq then
-        local echo = type(req) == "table" and req.echo or nil
-        respond(seq, { ok = false, error = "stale_seq", revision = S.revision }, echo)
-      elseif not req then
-        respond(seq, { ok = false, error = "bad_request" })
-      elseif not process(seq, req) then
+      process(id, req)
+      if S.drip then
         break
       end
     end
@@ -998,7 +975,6 @@ local function on_lines(buf, _, tick, firstline, lastline, new_lastline)
   end
   S.ticks[buf] = tick
   S.revision = S.revision + 1
-  rotate_nonce()
   local d = S.drip
   if d and d.buf == buf and block_text(d) ~= d.typed then
     -- the human typed inside the text the agent is writing: stop and undo
@@ -1349,7 +1325,6 @@ function M.start(opts)
   S.dir = dir
   S.session = util.nonce()
   S.revision = 0
-  S.last_seq = 0
   S.caret = nil
   S.buffers = {}
   S.ticks = {}
@@ -1375,7 +1350,6 @@ function M.start(opts)
     S.mcp = nil
     util.unlink(dir .. "/mcp.json")
   end
-  rotate_nonce()
   util.write_file(dir .. "/notifications.jsonl", "")
   write_changes()
 
@@ -1464,18 +1438,11 @@ function M.stop(reason, opts)
   -- drain requests that raced in just before the stop: they must get a
   -- failed tool call, never a silent timeout
   for _, name in ipairs(util.list_dir(S.dir, "req-") or {}) do
-    local seq = tonumber(name:match("^req%-(%d+)%.json$"))
-    local path = S.dir .. "/" .. name
-    local req = util.read_json(path)
-    if seq then
-      local echo = type(req) == "table" and req.echo or nil
-      respond(
-        seq,
-        { ok = false, error = "session_stopped", detail = detail, revision = S.revision },
-        echo
-      )
+    local id = name:match("^req%-(.+)%.json$")
+    if id then
+      respond(id, { ok = false, error = "session_stopped", detail = detail, revision = S.revision })
     end
-    util.unlink(path)
+    util.unlink(S.dir .. "/" .. name)
   end
   if S.timer then
     S.timer:stop()
@@ -1534,7 +1501,7 @@ function M.ask(prompt, range)
     vim.notify("agent_type: this buffer is not shared", vim.log.levels.WARN)
     return false
   end
-  flush_notify() -- typing just before the ask stays its own change
+  flush_notify() -- typing just before the ask is recorded before the ask joins it
   local first, last
   if range then
     first, last = range[1], range[2]
@@ -1546,7 +1513,10 @@ function M.ask(prompt, range)
   if not ch then
     return false
   end
-  ch.prompt = prompt ~= "" and prompt or nil
+  -- an ask that lands on an unread change adds its prompt to the one there
+  if prompt and prompt ~= "" and prompt ~= ch.prompt then
+    ch.prompt = ch.prompt and (ch.prompt .. "\n" .. prompt) or prompt
+  end
   write_changes()
   log_notification("human_ask", {
     buffer = buffer_obj(buf),

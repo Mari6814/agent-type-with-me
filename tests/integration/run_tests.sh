@@ -39,6 +39,8 @@ dots() { # $1=container: lines of the current buffer marked "not read yet"
 }
 unread() { atm status --json | jget changes_unread; }
 in_changes() { grep -qF -- "$1" "$STATE/changes.json"; } # without reading them
+# mid-write probe: nvim's live snapshot (atm cat would wait for the write to end)
+in_buffer() { grep -qF -- "$1" "$STATE"/buffers/*.txt; }
 saved_buffer() { # $1=container: what the human would have on disk after :w
   remote "$1" ':w! /state/saved.txt<CR>'
   sleep 0.4
@@ -158,8 +160,7 @@ t_interrupt() {
   atm push --expect "Hello from the human." --text "The agent is typing a long replacement." \
     --timeout 30 >"$ART/t5a.out" 2>&1 &
   local sub=$!
-  wait_for "agent text visible while it is still typing" 100 bash -c \
-    'bin/atm cat README.md | grep -q "agent is typing a"'
+  wait_for "agent text visible while it is still typing" 100 in_buffer "agent is typing a"
   remote atm-t5 ':13<CR>'
   remote atm-t5 '0'
   remote atm-t5 'f '
@@ -179,7 +180,7 @@ t_interrupt() {
   atm push --expect "submits small diffs." --text "applies paragraph-sized replacements." \
     --timeout 30 >"$ART/t5b.out" 2>&1 &
   sub=$!
-  wait_for "second write visible" 100 bash -c 'bin/atm cat README.md | grep -q "applies paragraph"'
+  wait_for "second write visible" 100 in_buffer "applies paragraph"
   remote atm-t5 ':7<CR>'
   remote atm-t5 '0'
   remote atm-t5 'iNOTE '
@@ -196,6 +197,14 @@ t_interrupt() {
   wait_for "human_edit notification flushed" 100 sh -c \
     'bin/atm notifications | grep -q "\"kind\": \"human_edit\""'
   assert_contains "human edit is in the audit log" "human_edit" "$(cat "$STATE/events.log")"
+
+  # (c) a read during the agent's typing waits for it: it sees the finished text
+  atm push --expect "applies paragraph-sized replacements." \
+    --text "applies replacements that are typed out slowly." --timeout 30 >/dev/null 2>&1 &
+  sub=$!
+  wait_for "third write in progress" 100 in_buffer "applies replace"
+  assert_contains "cat waited for the finished write" "typed out slowly." "$(atm cat README.md)"
+  wait "$sub"
   stop_nvim atm-t5
 }
 
@@ -400,7 +409,7 @@ t_stop() {
   atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
     >"$ART/t13a.out" 2>&1 &
   local sub=$!
-  wait_for "write in progress" 100 bash -c 'bin/atm cat README.md | grep -q "long replacement"'
+  wait_for "write in progress" 100 in_buffer "long replacement"
   remote atm-t13 ':AgentTypeStop<CR>'
   wait "$sub"
   assert_eq "the write in progress fails cleanly" "1" "$?"
@@ -420,7 +429,7 @@ t_stop() {
   atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
     >"$ART/t13c.out" 2>&1 &
   sub=$!
-  wait_for "write in progress (bang)" 100 bash -c 'bin/atm cat README.md | grep -q "long replacement"'
+  wait_for "write in progress (bang)" 100 in_buffer "long replacement"
   remote atm-t13b ':AgentTypeStop!<CR>'
   wait "$sub"
   assert_contains "bang keeps what was typed so far" "long replacement" "$(saved_buffer atm-t13b)"
