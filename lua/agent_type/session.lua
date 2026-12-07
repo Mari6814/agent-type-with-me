@@ -1086,8 +1086,7 @@ local function write_agent_brief()
     "# agent-type-with-me — live session",
     "",
     "The human is editing in nvim RIGHT NOW. You can read every open buffer",
-    "and type into them with the tool below. Files on disk are NOT written;",
-    "only the live buffers change (saving stays the human's job).",
+    "and type into them with the tool below.",
     "",
     "- session:    " .. session_dir,
     "- tool:       " .. tool,
@@ -1117,7 +1116,7 @@ local function write_agent_brief()
     "- If a call fails, read its message: stale_text means the human edited",
     "  that text first; run cat and quote what is there now. interrupted_by_human",
     "  means they typed inside the text you were writing and it was undone.",
-    "- Never save or write files. Keep each write paragraph-sized.",
+    "- Keep each write paragraph-sized.",
     "",
     "If you run the tool from another directory, pass --dir " .. session_dir,
   }

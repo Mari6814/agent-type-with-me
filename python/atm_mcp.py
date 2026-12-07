@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 SERVER = {"name": "agent-type-with-me", "version": "0.3.0"}
 
 INSTRUCTIONS = """agent-type-with-me: the human is editing live nvim buffers right now; these
-tools read them and type into them. Files on disk are never written.
+tools read them and type into them.
 
 1. atm_status shows the live session. When it fails, no nvim session is
    running: tell the human to start one with :AgentType.
@@ -65,13 +65,7 @@ tools read them and type into them. Files on disk are never written.
    in the text needs to change, with only a comment: atm_note.
 5. A failed call explains itself: stale_text means the human edited that
    text first (run atm_cat again); interrupted_by_human means they typed
-   inside the text you were writing (re-read and write again). Reads
-   (atm_changes, atm_cat) wait until your own typing is done.
-
-This channel is for live back-and-forth in the human's open buffers. You
-can still read any file for context and edit other files as usual; just do
-not write the files open in these buffers behind the human's back — type
-into the buffer instead, and leave saving to the human."""
+   inside the text you were writing (re-read and write again)."""
 
 
 def instructions(binary: str = "atm") -> str:
