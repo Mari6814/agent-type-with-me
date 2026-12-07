@@ -14,12 +14,13 @@ Requirements gathered from the objective:
    instead of landing in the wrong place;
 4. the human can talk to the agent **by typing** — any comment, no fixed
    style, is a candidate message the agent reads and judges; `:'<,'>AgentType`
-   is the explicit form. The request carries the marked text or the cursor
-   line — never a position the agent has to compute;
+   is the explicit form: a change over the marked lines (or the cursor line)
+   that carries a prompt — never a position the agent has to compute;
 5. the agent is **notified when the human types**, buffered so bursts do not
-   wake it per keystroke; every human change is an **unhandled change** the
-   agent can list with its text, and marks handled by acting on it or
-   acknowledging it — handled state is independent of what is saved on disk;
+   wake it per keystroke. The agent has this access to **wait** for edits
+   meant for it, not to go and do things. Every human change is listed with
+   its text; its lines carry a dot until the agent has **read** it — the
+   dot means "not read yet", nothing has to be closed or handled;
 6. everything the agent writes is **typed live**, word by word; if the human
    types inside the text being written, that write stops and is undone;
 7. sandboxing: the test rig runs inside docker (`Dockerfile`,
@@ -99,22 +100,22 @@ it back (undo is detected as a human edit through `on_lines`, which fires
 for undo too — unlike `TextChanged`).
 
 **Talking by typing.** The human's comments have no fixed style: they just
-type. Each debounced typing burst becomes an **unhandled change** — a record
-in `changes.json` with the buffer, the line range and the text of the region,
-tinted in the gutter (`•` + amber) — and a `human_edit` event in the feed
-naming the change id. Consecutive bursts in the same region merge into one
-change. The agent reads the change (`atm changes`, `atm cat`), judges whether
-it is directed at it, and processes it: a push that replaces the changed text
-handles it automatically; anything else is acknowledged with `atm handled`
-(id or all, optionally with a note that flashes in the message area). Handled
-state never depends on `:w` — the file on disk is the human's business.
-`:'<,'>AgentType [prompt]` is the explicit channel: it records the **marked
-text** (the last visual selection) or the **cursor line** with the prompt,
-anchored with extmarks so it follows edits.
+type. Each debounced typing burst becomes a **change** — a record in
+`changes.json` with the buffer, the line range and the text of the region —
+and a `human_edit` event in the feed naming the change id. Bursts in the
+same unread region merge into one change (its version goes up). Until the
+agent has read a change, its lines carry a dot (`•` + amber): the human sees
+what the agent has not seen yet. Reading is the only thing that clears it —
+`atm changes`, or `atm cat` of that buffer, sends a `read` with each change's
+version, so text the human added after the read stays dotted. There is
+nothing to close, acknowledge or handle: the agent judges for itself which
+changes are meant for it. `:'<,'>AgentType [prompt]` is the explicit channel:
+a change over the **marked lines** (or the **cursor line**) carrying the
+prompt, announced as a `human_ask` event. The agent answers in the text
+(typed live, with a `--note`), or with only a comment (`atm note`).
 
 **Text is the address.** `atm push --expect A --text B`: the plugin searches
-the live buffer for `A`; it must occur exactly once (or once inside the text
-of the request given with `--request ID`). Zero matches is `stale_text` —
+the live buffer for `A`; it must occur exactly once. Zero matches is `stale_text` —
 the human edited that text since the agent read it; several matches are
 `ambiguous_text`. `A` is removed at once and `B` is typed live in its place.
 Because the check is made against the buffer content at apply time, the
@@ -130,12 +131,11 @@ The moment the block differs, the human typed inside the agent's text: the
 write stops, the block is replaced by the original text plus whatever the
 human typed inside it (found with a longest-common-subsequence alignment of
 the two short strings), and the agent's call fails with
-`interrupted_by_human`. The agent re-reads (`atm requests`, `atm cat`) and
-writes again.
+`interrupted_by_human`. The agent re-reads (`atm cat`) and writes again.
 
 **Human → agent notifications.** Human edits are debounced (~400 ms quiet
 window, 2 s hard cap) into one `human_edit` event carrying the buffer and
-line range; requests and session start/stop are events
+line range; asks and session start/stop are events
 too. `atm wait` blocks until the next event, with no time limit unless
 `--timeout` is given.
 
@@ -213,16 +213,16 @@ when none is running.
 | `t_iso`            | XDG stdpaths, plugin loaded from the repo root, CLI next to it, key parity lua↔python |
 | `t_start`          | auto by default, session state, snapshot equals the file, the briefing teaches listening |
 | `t_push`           | quoted text replaced, `type` continues where it ended, empty text deletes |
-| `t_stale`          | `stale_text`, `ambiguous_text`, `no_such_request`, `bad_arg_expect`; buffer untouched |
+| `t_stale`          | `stale_text`, `ambiguous_text`, `bad_arg_expect`; buffer untouched |
 | `t_interrupt`      | typing inside the agent's text fails the call and undoes the write; typing before it does not |
-| `t_changes`        | a typed comment (no marker) is an unhandled change with text; bursts merge; a replacing push handles it; `atm handled` acknowledges |
+| `t_changes`        | a typed comment is an unread change with dots; bursts merge; reading (`changes`, `cat`) clears the dots, writing does not; an outdated read keeps newer text dotted |
 | `t_ask`            | `:'<,'>AgentType` carries the marked text, or the cursor line without a range; old marks are ignored |
-| `t_buffers`        | buffers opened later are shared; `--buffer`; default = latest request's buffer |
-| `t_requests_close` | a write that replaces a request's text closes it; `--request` scopes an ambiguous quote |
+| `t_buffers`        | buffers opened later are shared; `--buffer`; default = the buffer changed last |
+| `t_ambiguous`      | a quote found twice is refused; quoting more makes it unique |
 | `t_wait`           | `atm wait` blocks, ends on an edit and on session stop          |
 | `t_undo`           | human `u` reverts the last agent write; the agent is notified    |
 | `t_stop`           | stop undoes a write in progress (`!` keeps it); late calls fail, never hang |
-| `t_note`            | a write's `--note` is flashed and published; notes are capped; `handled` never touches the buffer |
+| `t_note`            | a write's `--note` is shown and published; notes are capped; `atm note` answers without touching the buffer |
 | `t_limits`         | size limits, `type` before any `push`, default buffer with two buffers |
 | `t_typing_speed`   | animation pacing and its cap; speed 0 is instant                 |
 | `t_mcp_live`       | `atm mcp` tools drive the live buffer end-to-end; the instructions teach listening |
@@ -232,8 +232,8 @@ when none is running.
 Host-side unit tests (`python3 -m unittest discover -s tests/unit`) cover
 the CLI and protocol logic against a fake plugin: project keys and session
 discovery (git root, fallback to the single active session), buffer name
-resolution, nonce and seq staleness, timeouts, the request/answer feed, the
-change ledger and `handled`, notes on push/type, every command's exit codes,
+resolution, nonce and seq staleness, timeouts, the event feed, the change
+ledger and `read`, `note`, notes on push/type, every command's exit codes,
 `install-mcp` merging (fresh root, preserved servers, idempotency, root
 opencode.json untouched), and the MCP handshake, tool list and failed
 tool-call shape.
@@ -249,30 +249,28 @@ Files under the session dir
 (`${ATM_DIR:-${TMPDIR:-/tmp}/type-with-me/<project>-<hash>}`):
 
 ```
-state.json           live state: revision, nonce, last_seq, buffers, caret, requests_open, changes_open, note, ...
+state.json           live state: revision, nonce, last_seq, buffers, caret, changes_unread, note, ...
 buffers/<nr>.txt     exact text of each shared buffer (unsaved edits too)
 req-%06d.json        agent request  {seq, nonce, op, args, echo}
 resp-%06d.json       nvim response  {seq, echo, ok, revision?, error?, detail?}
-notifications.jsonl  human feed: human_edit, human_request, session_start, session_stop
-requests.json        [{id, source, prompt, buffer, region?, cursor, open, at}]
-changes.json         [{id, buffer, first, last, text, open, at, revision, handled_at?}]
+notifications.jsonl  human feed: human_edit, human_ask, session_start, session_stop
+changes.json         [{id, buffer, first, last, text, prompt?, unread, version, at, read_at?}]
 events.log           audit log of every applied/rejected write and state change
 AGENT.md             the briefing for the agent
 ```
 
-- Ops: `push {expect, text, buf?, request?, note?}`, `type {text, buf?, note?}`,
-  `handled {id | all, note?}`.
+- Ops: `push {expect, text, buf?, note?}`, `type {text, buf?, note?}`,
+  `note {note}`, `read {changes: [{id, version}]}`. Only `push` and `type`
+  need the current nonce: a note or a read changes no text.
 - A request carries the current nonce and a random `echo` id; the CLI reads
   and attaches both for the agent, and a response only counts for the
   request whose echo it copies. A request prepared before a human edit
   (nonce rotated) is refused with `stale_nonce`.
-- Every debounced human edit burst becomes an unhandled change (merged with
-  overlapping ones); `atm changes` lists them with their text, a push that
-  replaces a change's region handles it, and `atm handled` acknowledges the
-  rest. `handled` is ledger state, not a buffer write.
+- Every debounced human edit burst becomes a change (merged with overlapping
+  unread ones); `atm changes` lists the unread ones with their text and
+  reads them, which clears their dots. Nothing is ever closed.
 - Error codes a failed call names: `stale_text`, `ambiguous_text`,
-  `interrupted_by_human`, `no_such_request`, `no_such_change`,
-  `no_such_buffer`, `buffer_required`, `no_position`, `too_large`,
+  `interrupted_by_human`, `no_such_buffer`, `buffer_required`, `no_position`, `too_large`,
   `bad_arg_*`, `stale_nonce`, `stale_seq`, `session_stopped`.
 - Size caps: 4000 bytes per push (`--expect` and `--text`), 200 per
   `type`, 80 per `--note`, 4000 per stored change text (`g:agent_type_*`

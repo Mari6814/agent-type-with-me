@@ -343,10 +343,6 @@ class TestWrites(EnvIsolatedTestCase):
         self.assertEqual(reqs[0]["op"], "push")
         self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
 
-    def test_push_scoped_to_a_request(self) -> None:
-        reqs = self._record(lambda: core.push(self.session_dir, "old", "", extra={"request": 7}))
-        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "", "request": 7})
-
     def test_push_with_note(self) -> None:
         reqs = self._record(
             lambda: core.push(self.session_dir, "old", "new", extra={"note": "tightening"})
@@ -361,24 +357,26 @@ class TestWrites(EnvIsolatedTestCase):
         reqs = self._record(lambda: core.type_text(self.session_dir, "more ", note="continuing"))
         self.assertEqual(reqs[0]["args"], {"text": "more ", "note": "continuing"})
 
-    def test_handled_one_and_all(self) -> None:
-        reqs = self._record(
-            lambda: [
-                core.handled(self.session_dir, change=5),
-                core.handled(self.session_dir, change="all", note="seen"),
-            ]
-        )
-        self.assertEqual(reqs[0]["op"], "handled")
-        self.assertEqual(reqs[0]["args"], {"id": 5})
-        self.assertEqual(reqs[1]["args"], {"all": True, "note": "seen"})
+    def test_note(self) -> None:
+        reqs = self._record(lambda: core.note(self.session_dir, "nothing to change"))
+        self.assertEqual(reqs[0]["op"], "note")
+        self.assertEqual(reqs[0]["args"], {"note": "nothing to change"})
 
-    def test_handled_rejection_raises(self) -> None:
-        plugin = FakePlugin(self.session_dir, reject_next="no_such_change")
-        try:
-            with self.assertRaisesRegex(core.AtmError, "no_such_change"):
-                core.handled(self.session_dir, change=9)
-        finally:
-            plugin.close()
+    def test_empty_note_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_note"):
+            core.note(self.session_dir, "")
+
+    def test_mark_read_sends_the_unread_versions(self) -> None:
+        found = [
+            {"id": 1, "version": 3, "unread": True},
+            {"id": 2, "version": 1, "unread": False},
+        ]
+        reqs = self._record(lambda: core.mark_read(self.session_dir, found))
+        self.assertEqual(reqs[0]["op"], "read")
+        self.assertEqual(reqs[0]["args"], {"changes": [{"id": 1, "version": 3}]})
+
+    def test_mark_read_of_nothing_sends_nothing(self) -> None:
+        self.assertEqual(self._record(lambda: core.mark_read(self.session_dir, [])), [])
 
     def test_empty_type_is_refused_client_side(self) -> None:
         with self.assertRaisesRegex(core.AtmError, "bad_arg_text"):
@@ -386,16 +384,16 @@ class TestWrites(EnvIsolatedTestCase):
 
 
 class TestChanges(EnvIsolatedTestCase):
-    def test_changes_reads_open_ones_by_default(self) -> None:
+    def test_changes_reads_unread_ones_by_default(self) -> None:
         write_json(
             self.session_dir / "changes.json",
             [
-                {"id": 1, "text": "old note", "open": False},
-                {"id": 2, "text": "tighten this", "open": True},
+                {"id": 1, "text": "old note", "unread": False},
+                {"id": 2, "text": "tighten this", "unread": True},
             ],
         )
         self.assertEqual([c["id"] for c in core.changes(self.session_dir)], [2])
-        self.assertEqual(len(core.changes(self.session_dir, include_closed=True)), 2)
+        self.assertEqual(len(core.changes(self.session_dir, include_read=True)), 2)
         self.assertEqual(core.changes(self.root), [])
 
     def test_changes_tolerates_an_empty_object_file(self) -> None:
@@ -561,15 +559,6 @@ class TestUninstallMcp(unittest.TestCase):
 
 
 class TestFeed(EnvIsolatedTestCase):
-    def test_requests_reads_open_ones_by_default(self) -> None:
-        write_json(
-            self.session_dir / "requests.json",
-            [{"id": 1, "prompt": "a", "open": False}, {"id": 2, "prompt": "b", "open": True}],
-        )
-        self.assertEqual([r["id"] for r in core.requests(self.session_dir)], [2])
-        self.assertEqual(len(core.requests(self.session_dir, include_closed=True)), 2)
-        self.assertEqual(core.requests(self.root), [])
-
     def _note(self, n: int) -> None:
         with (self.session_dir / "notifications.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({"n": n, "kind": "human_edit"}) + "\n")
@@ -627,50 +616,42 @@ class TestCli(EnvIsolatedTestCase):
         code, _ = self._run(["cat", "nope", "--dir", str(self.session_dir)])
         self.assertEqual(code, 1)
 
-    def test_requests(self) -> None:
-        write_json(
-            self.session_dir / "requests.json", [{"id": 1, "prompt": "tighten", "open": True}]
-        )
-        code, out = self._run(["requests", "--dir", str(self.session_dir)])
-        self.assertEqual(json.loads(out)["prompt"], "tighten")
-        (self.session_dir / "requests.json").unlink()
-        code, out = self._run(["requests", "--dir", str(self.session_dir)])
-        self.assertEqual((code, out), (0, ""))
-
     def test_changes(self) -> None:
         write_json(
             self.session_dir / "changes.json",
-            [{"id": 2, "text": "tighten this", "open": True}],
+            [{"id": 2, "text": "tighten this", "unread": True, "version": 4}],
         )
-        code, out = self._run(["changes", "--dir", str(self.session_dir)])
+        plugin = FakePlugin(self.session_dir)
+        try:
+            code, out = self._run(["changes", "--dir", str(self.session_dir)])
+        finally:
+            plugin.close()
         self.assertEqual((code, json.loads(out)["text"]), (0, "tighten this"))
+        # reading them is what clears the human's dots
+        self.assertEqual(plugin.reqs[0]["op"], "read")
+        self.assertEqual(plugin.reqs[0]["args"], {"changes": [{"id": 2, "version": 4}]})
+        write_json(
+            self.session_dir / "changes.json",
+            [{"id": 2, "text": "tighten this", "unread": False, "version": 4}],
+        )
         code, out = self._run(["changes", "--all", "--dir", str(self.session_dir)])
-        self.assertEqual(json.loads(out)["open"], True)
+        self.assertEqual(json.loads(out)["unread"], False)
         (self.session_dir / "changes.json").unlink()
         code, out = self._run(["changes", "--dir", str(self.session_dir)])
         self.assertEqual((code, out), (0, ""))
 
-    def test_handled_parser(self) -> None:
-        parser = atm_cli.build_parser()
-        self.assertEqual(parser.parse_args(["handled", "--id", "3"]).id, 3)
-        self.assertTrue(parser.parse_args(["handled", "--all"]).all)
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["handled"])
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["handled", "--id", "3", "--all"])
-
-    def test_handled_cli(self) -> None:
+    def test_note_cli(self) -> None:
         plugin = FakePlugin(self.session_dir)
         try:
             code, out = self._run(
-                ["handled", "--id", "2", "--note", "done", "--dir", str(self.session_dir)]
+                ["note", "no, nothing else uses it", "--dir", str(self.session_dir)]
             )
         finally:
             plugin.close()
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["ok"])
-        self.assertEqual(plugin.reqs[0]["op"], "handled")
-        self.assertEqual(plugin.reqs[0]["args"], {"id": 2, "note": "done"})
+        self.assertEqual(plugin.reqs[0]["op"], "note")
+        self.assertEqual(plugin.reqs[0]["args"], {"note": "no, nothing else uses it"})
 
     def test_install_mcp_cli(self) -> None:
         root = self.root / "wirerepo"
@@ -823,12 +804,16 @@ class TestMcp(unittest.TestCase):
         self.assertIn("run_in_background", instructions)
         self.assertNotIn("{atm}", instructions)
         self.assertIn("atm_changes", instructions)
-        self.assertIn("atm_handled", instructions)
+        self.assertIn("atm_note", instructions)
+        # ...and that the access is for waiting on edits meant for it
+        self.assertIn("wait for\n   edits in the buffer that are meant for you", instructions)
         self.assertIn("atm_push", instructions)
         tools = by_id[2]["result"]["tools"]
         self.assertEqual(set(mcp.TOOL_COMMANDS), {t["name"] for t in tools})
         self.assertIn("atm_changes", {t["name"] for t in tools})
-        self.assertIn("atm_handled", {t["name"] for t in tools})
+        self.assertIn("atm_note", {t["name"] for t in tools})
+        self.assertNotIn("atm_handled", {t["name"] for t in tools})
+        self.assertNotIn("atm_requests", {t["name"] for t in tools})
         self.assertNotIn("atm_scratch", {t["name"] for t in tools})
         self.assertEqual(by_id[3]["result"], {})
         self.assertEqual(by_id[4]["error"]["code"], -32601)
@@ -847,7 +832,7 @@ class TestMcp(unittest.TestCase):
     def test_build_argv_mirrors_the_cli(self) -> None:
         argv = mcp.build_argv(
             "atm_push",
-            {"expect": "a", "text": "b", "buffer": "3", "request": 7, "note": "why", "timeout": 4},
+            {"expect": "a", "text": "b", "buffer": "3", "note": "why", "timeout": 4},
         )
         self.assertEqual(
             argv,
@@ -861,22 +846,18 @@ class TestMcp(unittest.TestCase):
                 "b",
                 "--note",
                 "why",
-                "--request",
-                "7",
                 "--timeout",
                 "4",
             ],
         )
         self.assertEqual(mcp.build_argv("atm_status", {}), ["status", "--json"])
         self.assertEqual(mcp.build_argv("atm_cat", {"buffer": "x"}), ["cat", "x"])
-        self.assertEqual(mcp.build_argv("atm_requests", {"all": True}), ["requests", "--all"])
         self.assertEqual(mcp.build_argv("atm_changes", {"all": True}), ["changes", "--all"])
         self.assertEqual(mcp.build_argv("atm_changes", {}), ["changes"])
-        self.assertEqual(mcp.build_argv("atm_handled", {"id": 5}), ["handled", "--id", "5"])
-        self.assertEqual(mcp.build_argv("atm_handled", {"all": True}), ["handled", "--all"])
+        self.assertEqual(mcp.build_argv("atm_note", {"note": "seen"}), ["note", "seen"])
         self.assertEqual(
-            mcp.build_argv("atm_handled", {"id": 5, "note": "seen"}),
-            ["handled", "--id", "5", "--note", "seen"],
+            mcp.build_argv("atm_type", {"text": "more ", "note": "why"}),
+            ["type", "more ", "--note", "why"],
         )
         with self.assertRaises(KeyError):
             mcp.build_argv("atm_nope", {})
@@ -896,7 +877,10 @@ class TestMcp(unittest.TestCase):
                 },
             )
             (d / "buffers" / "3.txt").write_text("hello live buffer", encoding="utf-8")
-            write_json(d / "changes.json", [{"id": 2, "text": "tighten this", "open": True}])
+            write_json(
+                d / "changes.json",
+                [{"id": 2, "text": "tighten this", "unread": True, "version": 1}],
+            )
             plugin = FakePlugin(d)
             try:
                 out = self._serve(
@@ -904,7 +888,7 @@ class TestMcp(unittest.TestCase):
                         self._call(1, "atm_status", {}),
                         self._call(2, "atm_push", {"expect": "hello", "text": "goodbye"}),
                         self._call(3, "atm_changes", {}),
-                        self._call(4, "atm_handled", {"id": 2, "note": "done"}),
+                        self._call(4, "atm_note", {"note": "done"}),
                         self._call(5, "atm_cat", {"buffer": "3"}),
                     ],
                     env_dir=d,
@@ -916,8 +900,9 @@ class TestMcp(unittest.TestCase):
         self.assertNotIn("isError", replies[2]["result"])
         self.assertEqual(plugin.reqs[0]["args"], {"expect": "hello", "text": "goodbye"})
         self.assertIn("tighten this", replies[3]["result"]["content"][0]["text"])
-        self.assertEqual(plugin.reqs[1]["op"], "handled")
-        self.assertEqual(plugin.reqs[1]["args"], {"id": 2, "note": "done"})
+        self.assertEqual(plugin.reqs[1]["op"], "read")
+        self.assertEqual(plugin.reqs[2]["op"], "note")
+        self.assertEqual(plugin.reqs[2]["args"], {"note": "done"})
         self.assertIn("hello live buffer", replies[5]["result"]["content"][0]["text"])
 
     def test_failed_write_is_a_tool_error(self) -> None:

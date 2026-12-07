@@ -8,11 +8,11 @@ the agent in the other window uses to read those buffers and type into them.
 Text is the address, the agent never sends a position:
 
     atm wait                                  # block until the human edits/asks
-    atm changes                               # what they changed, not yet handled
+    atm changes                               # what they changed since you looked
     atm cat [BUFFER]                          # live buffer text, unsaved edits included
     atm push --expect "<current text>" --text "<new text>" [--note "why"]
     atm type "more words "                    # keep typing where a push ended
-    atm handled --id N | --all                # mark a change processed
+    atm note "the answer"                     # a comment for the human, nothing typed
     atm install-mcp                           # wire opencode & claude in this repo
     atm uninstall-mcp                         # remove that wiring again
 
@@ -21,10 +21,10 @@ quoted: if the human edited it first, the call fails with stale_text and the
 agent re-reads. If the human types INSIDE the text the agent is writing, nvim
 stops that write and undoes it (interrupted_by_human).
 
-Every human change is an unhandled change until the agent acts on it (a push
-that replaces the changed text handles it) or marks it (`handled`). Comments
-have no fixed style: the agent reads each change and judges whether it is
-directed at it.
+Every human edit is a change; its lines carry a dot for the human until the
+agent has read it (`changes`, or `cat` of that buffer). Nothing is closed:
+comments have no fixed style, and the agent judges whether a change is meant
+for it.
 
 Sessions are found by project: the git root of the current directory (or the
 directory itself outside a repository) maps to
@@ -64,17 +64,6 @@ def _buffer_arg(args: argparse.Namespace) -> int | None:
     return core.resolve_buffer(core.load_state(core.find_dir(args.dir)), args.buffer)
 
 
-def _where(args: argparse.Namespace) -> dict[str, Any] | None:
-    """--buffer and --request of a push, as the plugin's search scope."""
-    where: dict[str, Any] = {}
-    buf = _buffer_arg(args)
-    if buf is not None:
-        where["buf"] = buf
-    if args.request is not None:
-        where["request"] = args.request
-    return where or None
-
-
 def handle_status(args: argparse.Namespace) -> int:
     """Print the live session state."""
     d = core.find_dir(args.dir)
@@ -89,7 +78,7 @@ def handle_status(args: argparse.Namespace) -> int:
     print("buffers:")
     for line in _buffer_lines(state):
         print("  " + line)
-    print(f"open requests: {state.get('requests_open', 0)}")
+    print(f"unread changes: {state.get('changes_unread', 0)}")
     scratch = state.get("scratch")
     if scratch:
         print(f"scratch:       {scratch.get('style')}, {scratch.get('lines')} lines")
@@ -118,30 +107,26 @@ def handle_cat(args: argparse.Namespace) -> int:
     """Print the live text of one buffer, or of every buffer with headers."""
     d = core.find_dir(args.dir)
     state = core.load_state(d)
+    unread = core.changes(d)
     if args.buffer is not None:
         nr = core.resolve_buffer(state, args.buffer)
         sys.stdout.write(core.read_buffer(d, nr))
+        core.mark_read(d, [c for c in unread if c.get("buffer", {}).get("nr") == nr])
         return 0
     for b in core.buffers_of(state):
         changed = " (modified)" if b.get("modified") else ""
         print(f"=== buffer {b.get('nr')}: {b.get('name') or '(no name)'}{changed} ===")
         print(core.read_buffer(d, int(b["nr"])))  # a blank line separates buffers
-    return 0
-
-
-def handle_requests(args: argparse.Namespace) -> int:
-    """Print the human's requests as JSON lines."""
-    found = core.requests(core.find_dir(args.dir), include_closed=args.all)
-    for req in found:
-        print(json.dumps(req))
-    if not found:
-        log.warning("no %srequests", "" if args.all else "open ")
+    core.mark_read(d, unread)
     return 0
 
 
 def handle_push(args: argparse.Namespace) -> int:
     """Replace the expected text with the new text; print the response."""
-    extra: dict[str, Any] = _where(args) or {}
+    extra: dict[str, Any] = {}
+    buf = _buffer_arg(args)
+    if buf is not None:
+        extra["buf"] = buf
     if args.note is not None:
         extra["note"] = args.note
     resp = core.push(
@@ -169,24 +154,20 @@ def handle_type(args: argparse.Namespace) -> int:
 
 
 def handle_changes(args: argparse.Namespace) -> int:
-    """Print the human's unhandled changes as JSON lines."""
-    found = core.changes(core.find_dir(args.dir), include_closed=args.all)
+    """Print the human's unread changes as JSON lines; they count as read now."""
+    d = core.find_dir(args.dir)
+    found = core.changes(d, include_read=args.all)
     for ch in found:
         print(json.dumps(ch))
     if not found:
-        log.warning("no %schanges", "" if args.all else "open ")
+        log.warning("no %schanges", "" if args.all else "unread ")
+    core.mark_read(d, found)
     return 0
 
 
-def handle_handled(args: argparse.Namespace) -> int:
-    """Mark a change, a request or everything as handled; print the response."""
-    resp = core.handled(
-        core.find_dir(args.dir),
-        change="all" if args.all else args.id,
-        request=args.request,
-        note=args.note,
-        timeout=args.timeout,
-    )
+def handle_note(args: argparse.Namespace) -> int:
+    """Show the human a comment without touching the text; print the response."""
+    resp = core.note(core.find_dir(args.dir), args.text, timeout=args.timeout)
     print(json.dumps(resp))
     return 0
 
@@ -273,7 +254,7 @@ def _timeout_option(p: argparse.ArgumentParser, default: float, help_text: str) 
 
 
 def _read_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
-    """Commands that only look: status, buffers, cat, requests, changes."""
+    """Commands that look: status, buffers, cat, changes."""
     p = sub.add_parser("status", help="live session state")
     _session_dir_option(p)
     p.add_argument("--json", action="store_true", help="print the raw state.json")
@@ -288,24 +269,18 @@ def _read_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
     _session_dir_option(p)
     p.set_defaults(func=handle_cat)
 
-    p = sub.add_parser("requests", help="what the human asked, as JSON lines")
-    p.add_argument("--all", action="store_true", help="include requests that were answered")
-    _session_dir_option(p)
-    p.set_defaults(func=handle_requests)
-
-    p = sub.add_parser("changes", help="the human's buffer changes, not yet handled, as JSON lines")
-    p.add_argument("--all", action="store_true", help="include changes that were handled")
+    p = sub.add_parser("changes", help="what the human changed since you looked, as JSON lines")
+    p.add_argument("--all", action="store_true", help="include changes you already read")
     _session_dir_option(p)
     p.set_defaults(func=handle_changes)
 
 
 def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
-    """Commands that type, mark or wait: push, type, handled, wait."""
-    note_help = "short comment nvim flashes to the human while you write (at most 80 bytes)"
+    """Commands that type, comment or wait: push, type, note, wait."""
+    note_help = "short comment shown to the human with the write (at most 80 bytes)"
     p = sub.add_parser("push", help="replace text: it must match --expect exactly once")
     _text_options(p, expect_required=True, text_required=False)
     p.add_argument("--buffer", default=None, help="which buffer: number, file name or path")
-    p.add_argument("--request", type=int, default=None, help="match --expect inside this request")
     p.add_argument("--note", default=None, help=note_help)
     _timeout_option(p, 15.0, "seconds to wait for nvim")
     _session_dir_option(p)
@@ -319,19 +294,13 @@ def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None
     _session_dir_option(p)
     p.set_defaults(func=handle_type)
 
-    p = sub.add_parser("handled", help="mark a change, a request or everything as handled")
-    which = p.add_mutually_exclusive_group(required=True)
-    which.add_argument("--id", type=int, default=None, help="the change to mark (see atm changes)")
-    which.add_argument(
-        "--request", type=int, default=None, help="the request to close (see atm requests)"
-    )
-    which.add_argument("--all", action="store_true", help="mark every open change and request")
-    p.add_argument("--note", default=None, help=note_help)
+    p = sub.add_parser("note", help="show the human a comment; nothing is typed")
+    p.add_argument("text", help="the comment (at most 80 bytes)")
     _timeout_option(p, 15.0, "seconds to wait for nvim")
     _session_dir_option(p)
-    p.set_defaults(func=handle_handled)
+    p.set_defaults(func=handle_note)
 
-    p = sub.add_parser("wait", help="block until the human edits, asks, answers or stops")
+    p = sub.add_parser("wait", help="block until the human edits, asks or stops")
     p.add_argument("--after", type=int, default=None, help="event number to wait past")
     _timeout_option(p, 0.0, "seconds to wait (0: no limit)")
     _session_dir_option(p)

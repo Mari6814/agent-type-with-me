@@ -8,8 +8,9 @@ behind bin/atm.
   comment and the paragraph with the rewrite, typed live, with a note. The
   human asks a question further down meanwhile; the agent answers with only
   a note in the status line, leaving the text alone.
-- interrupt: start a rewrite and touch --started so the human can type INTO
-  the text being written. That call fails with interrupted_by_human and the
+- interrupt: the human marks the intro and sends it with :'<,'>AgentType;
+  start the rewrite and touch --started so the human can type INTO the text
+  being written. That call fails with interrupted_by_human and the
   write is undone; re-read, then finish the rewrite on the text that is
   there now.
 """
@@ -28,7 +29,7 @@ sys.path.insert(0, str(REPO / "python"))
 
 import atm_core as core  # noqa: E402
 
-ONE_SENTENCE = "The API returns structured JSON errors that clients parse directly.\n"
+ONE_SENTENCE = "The API returns structured JSON errors that clients parse directly."
 
 # what the human types in the comment scenario (demo/record.sh types the same)
 COMMENT = "make this one sentence, errors are JSON now"
@@ -42,56 +43,24 @@ REWRITE = "The service exposes a JSON API with structured JSON errors."
 ANSWER_NOTE = "no, this is its only mention: safe to drop"
 
 
-class Agent:
-    """Protocol handle for the scripted agent: session dir + transcript."""
-
-    def __init__(self, d: Path, transcript: list[dict[str, Any]], started: Path | None) -> None:
-        """Bind the session dir, the transcript and the optional start marker."""
-        self.d = d
-        self.transcript = transcript
-        self.started = started
-
-    def seen_ids(self) -> set[int]:
-        """Ids of the requests this agent already handled."""
-        return {t["request"] for t in self.transcript if "request" in t}
-
-    def wait_request(self, timeout: float = 60.0) -> dict[str, Any]:
-        """Block until an open request shows up that was not handled yet."""
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            seen = self.seen_ids()
-            for req in core.requests(self.d):
-                if req["id"] not in seen:
-                    return req
-            time.sleep(0.1)
-        raise SystemExit(f"no new request within {timeout}s")
-
-    def rewrite(self, req: dict[str, Any], expect: str, text: str) -> dict[str, Any]:
-        """Push `text` in place of `expect`, scoped to the request."""
-        if self.started is not None:
-            self.started.touch()
-        resp = core.push(self.d, expect, text, extra={"request": req["id"]}, timeout=30)
-        self.transcript.append(
-            {"request": req["id"], "prompt": req["prompt"], "revision": resp["revision"]}
-        )
-        return resp
-
-
-def wait_change(d: Path, text: str, timeout: float = 90.0) -> dict[str, Any]:
-    """Block until an unhandled change holds `text` (the human finished typing it)."""
+def wait_change(
+    d: Path, text: str | None = None, *, prompt: bool = False, timeout: float = 90.0
+) -> dict[str, Any]:
+    """Block until an unread change holds `text` (or carries a prompt), and read it."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         for ch in core.changes(d):
-            if text in ch.get("text", ""):
+            if (text and text in ch.get("text", "")) or (prompt and ch.get("prompt")):
+                core.mark_read(d, [ch])  # the human's dots go: the agent has read it
                 return ch
         time.sleep(0.1)
-    raise SystemExit(f"no change with {text!r} within {timeout}s")
+    raise SystemExit(f"no change with {text or 'a prompt'!r} within {timeout}s")
 
 
 def scenario_comment(
     d: Path, transcript: list[dict[str, Any]], started: Path | None
 ) -> dict[str, Any]:
-    """Answer a typed comment with an edit, and a typed question with a note."""
+    """Answer a typed comment with an edit, and a typed question with only a note."""
     wait_change(d, COMMENT)
     time.sleep(0.8)  # a real agent reads before it writes
     if started is not None:
@@ -105,44 +74,36 @@ def scenario_comment(
     )
     transcript.append({"comment": COMMENT, "revision": resp["revision"]})
 
-    question = wait_change(d, QUESTION)
+    wait_change(d, QUESTION)
     time.sleep(1.2)
-    core.handled(d, change=question["id"], note=ANSWER_NOTE)
+    core.note(d, ANSWER_NOTE)
     transcript.append({"question": QUESTION, "answer": ANSWER_NOTE})
     return {"ok": True, "comments": 2, "interrupted": 0}
 
 
 def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path) -> dict[str, Any]:
-    """Rewrite a section; the human types into the text being written."""
-    agent = Agent(d, transcript, started)
-    req = agent.wait_request()
-    original = req["region"]["text"]
-
+    """Rewrite the marked paragraph; the human types into the text being written."""
+    ch = wait_change(d, prompt=True)
     started.touch()
     try:
-        core.push(d, original, ONE_SENTENCE, extra={"request": req["id"]}, timeout=30)
+        core.push(d, ch["text"], ONE_SENTENCE, timeout=30)
     except core.AtmError as exc:
         if "interrupted_by_human" not in str(exc):
             raise
-        transcript.append({"request": req["id"], "interrupted": True, "error": str(exc)})
+        transcript.append({"change": ch["id"], "interrupted": True, "error": str(exc)})
     else:
         raise SystemExit("the human did not type into the agent's text")
 
     # the write was undone and the human's words stayed: the recovery is to
     # re-read the paragraph as it is now and write again
     time.sleep(3.0)  # let the human finish typing
-    transcript.append(
-        {"request": req["id"], "prompt": req["prompt"], "reread": core.load_state(d)["revision"]}
-    )
-    agent.started = None
     for _attempt in range(10):
-        # re-read: the paragraph now holds the human's words as well
         state = core.load_state(d)
         text = core.read_buffer(d, core.buffers_of(state)[0]["nr"])
         start = text.index("## Intro\n\n") + len("## Intro\n\n")
-        current = text[start : text.index("\n## Flags", start)]
+        current = text[start : text.index("\n\n## Flags", start)]
         try:
-            resp = agent.rewrite(req, current, ONE_SENTENCE)
+            resp = core.push(d, current, ONE_SENTENCE, timeout=30)
             break
         except core.AtmError as exc:
             if "stale_" not in str(exc):
@@ -150,7 +111,8 @@ def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path)
             time.sleep(0.5)  # the human is still typing: read again, retry
     else:
         raise SystemExit("could not finish the rewrite")
-    return {"ok": True, "requests": 1, "interrupted": 1, "revision": resp["revision"]}
+    transcript.append({"change": ch["id"], "rewritten": resp["revision"]})
+    return {"ok": True, "interrupted": 1, "revision": resp["revision"]}
 
 
 def main(argv: list[str] | None = None) -> int:

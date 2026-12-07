@@ -56,7 +56,7 @@ On screen:
 
 - **`@agent`** and a green caret: where the agent types next
 - shaded lines with **`@agent typing 5-6`**: what it's writing right now
-- **`•`** and amber lines: your changes it hasn't handled yet
+- **`•`** and amber lines: your changes the agent hasn't read yet
 - **`@agent (interrupted)`** in red: you typed into its text, so it backed off
 - `agent: …` in the message line: its comment (kept in `:messages`)
 
@@ -67,10 +67,10 @@ exposes the same commands as tools.
 
 ```sh
 atm wait                                   # block until the human edits, asks or stops
-atm changes / atm requests                 # what they typed / marked, not yet handled
+atm changes                                # what they changed since you looked
 atm cat [BUFFER]                           # live buffer text
 atm push --expect "<old>" --text "<new>" --note "what I did"   # replace text, typed live
-atm handled --id N --note "the answer"     # answer with only a comment
+atm note "the answer"                      # answer with only a comment
 ```
 
 Text is the address: `--expect` must appear exactly once in the buffer, or

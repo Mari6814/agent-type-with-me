@@ -30,6 +30,15 @@ print(json.dumps(cur) if isinstance(cur, (dict, list)) else cur)
 buffer() { atm cat README.md; } # the shared demo buffer, exact text
 line() { buffer | sed -n "$1p"; }
 now_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'; }
+rexpr() { # $1=container, $2=vimscript expression evaluated in the human's nvim
+  docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp/atm-home "$1" \
+    nvim --server "$SOCK" --remote-expr "$2"
+}
+dots() { # $1=container: lines of the current buffer marked "not read yet"
+  rexpr "$1" 'luaeval("#vim.tbl_filter(function(m) return (m[4].sign_text or \"\"):find(\"•\") end, vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, {details = true}))")'
+}
+unread() { atm status --json | jget changes_unread; }
+in_changes() { grep -qF -- "$1" "$STATE/changes.json"; } # without reading them
 saved_buffer() { # $1=container: what the human would have on disk after :w
   remote "$1" ':w! /state/saved.txt<CR>'
   sleep 0.4
@@ -88,7 +97,7 @@ t_start() {
   assert_not_contains "briefing never talks about nonces" "nonce" "$(cat "$STATE/AGENT.md")"
   assert_contains "briefing teaches push" "push --expect" "$(cat "$STATE/AGENT.md")"
   assert_contains "briefing teaches listening" "wait" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing teaches unhandled changes" "atm handled" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing teaches note-only answers" "atm note" "$(cat "$STATE/AGENT.md")"
   assert_not_contains "briefing has no fixed comment style" "agent:" "$(cat "$STATE/AGENT.md")"
   assert_not_contains "briefing dropped the scratch panel" "scratch" "$(cat "$STATE/AGENT.md")"
   assert_eq "changes ledger starts empty" "" "$(atm changes)"
@@ -131,9 +140,6 @@ t_stale() {
   assert_eq "ambiguous text is refused" "1" "$?"
   assert_contains "refusal names ambiguous_text and the count" "ambiguous_text" "$(cat "$ART/t4b.out")"
   assert_contains "refusal counts the occurrences" "appears" "$(cat "$ART/t4b.out")"
-  atm push --expect "Hello from the human." --text "x" --request 99 >"$ART/t4c.out" 2>&1
-  assert_eq "unknown request is refused" "1" "$?"
-  assert_contains "refusal names no_such_request" "no_such_request" "$(cat "$ART/t4c.out")"
   atm push --expect "" --text "x" >"$ART/t4d.out" 2>&1
   assert_eq "empty expect is refused" "1" "$?"
   assert_contains "refusal names bad_arg_expect" "bad_arg_expect" "$(cat "$ART/t4d.out")"
@@ -196,88 +202,100 @@ t_interrupt() {
 # ---------------------------------------------- talking by typing in a buffer
 t_changes() {
   start_nvim atm-t6 demo/README.md -c 'AgentType' || return 1
-  # a typed comment — no marker, no fixed style — becomes an unhandled change
+  # a typed comment — no marker, no fixed style — becomes a change the agent
+  # has not read yet: its line carries a dot for the human
   remote atm-t6 ':1<CR>'
   remote atm-t6 'o'
   remote atm-t6 'can you tighten this intro?'
   remote atm-t6 '<Esc>'
-  wait_for "a typed line becomes an unhandled change" 100 bash -c \
-    'bin/atm changes | grep -q "tighten this intro"'
-  local change
-  change="$(atm changes | head -1)"
-  assert_eq "change carries the text" "can you tighten this intro?" "$(printf '%s' "$change" | jf text)"
-  assert_eq "change is open" "True" "$(printf '%s' "$change" | jf open)"
-  assert_contains "change carries the buffer" "README.md" "$change"
-  assert_eq "state counts unhandled changes" "1" "$(atm status --json | jget changes_open)"
-  assert_eq "no request was created (no fixed style needed)" "0" "$(atm requests | grep -c . || true)"
+  wait_for "a typed line becomes an unread change" 100 in_changes "tighten this intro"
+  assert_eq "state counts it unread" "1" "$(unread)"
+  assert_eq "its line carries a dot" "1" "$(dots atm-t6)"
   assert_contains "human_edit event references the change" '"change":' "$(atm notifications)"
 
   # typing more in the same line MERGES, it does not stack a second change
   remote atm-t6 'A'
   remote atm-t6 ' and make it sing'
   remote atm-t6 '<Esc>'
-  wait_for "the merged change carries the full text" 100 bash -c \
-    'bin/atm changes | grep -q "make it sing"'
-  assert_eq "still one open change (merged)" "1" "$(atm changes | grep -c . || true)"
+  wait_for "the merged change carries the full text" 100 in_changes "make it sing"
+  assert_eq "still one unread change (merged)" "1" "$(unread)"
 
-  # the agent answers by replacing the changed text: that handles it
-  atm push --expect "can you tighten this intro? and make it sing" \
-    --text "The demo document that shows live agent collaboration." \
-    --note "tightening the intro" >"$ART/t6a.out" 2>&1
-  assert_eq "push replaced the comment" "0" "$?"
-  assert_contains "new text in the buffer" "live agent collaboration" "$(buffer)"
-  assert_not_contains "comment gone" "tighten this intro" "$(buffer)"
-  assert_eq "replacing the changed text handled it" "0" "$(atm changes | grep -c . || true)"
-  assert_eq "no unhandled changes left in state" "0" "$(atm status --json | jget changes_open)"
-  assert_eq "handled change still listed with --all" "1" "$(atm changes --all | grep -c . || true)"
-  assert_eq "handled change is closed" "False" "$(atm changes --all | head -1 | jf open)"
-  assert_contains "the note was flashed" "tightening the intro" "$(atm status --json)"
+  # reading is all it takes: the dots go, nothing is closed or handled
+  local change
+  change="$(atm changes)"
+  assert_eq "atm changes lists it once" "1" "$(printf '%s\n' "$change" | grep -c .)"
+  assert_eq "change carries the text" "can you tighten this intro? and make it sing" \
+    "$(printf '%s' "$change" | jf text)"
+  assert_contains "change carries the buffer" "README.md" "$change"
+  wait_for "reading cleared the dots" 50 bash -c '[ "$(bin/atm status --json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"changes_unread\"])")" = 0 ]'
+  assert_eq "no dot left" "0" "$(dots atm-t6)"
+  assert_eq "nothing new to read" "0" "$(atm changes | grep -c . || true)"
+  assert_eq "--all still lists what was read" "False" "$(atm changes --all | head -1 | jf unread)"
 
-  # an explicit handled: the agent read it, no action needed
+  # a write does not count as reading: the agent's push leaves the dots alone
   remote atm-t6 ':5<CR>'
   remote atm-t6 'o'
   remote atm-t6 'just a note, not for the agent'
   remote atm-t6 '<Esc>'
-  wait_for "second change recorded" 100 bash -c \
-    'bin/atm changes | grep -q "not for the agent"'
-  local id
-  id="$(atm changes | head -1 | jf id)"
-  atm handled --id "$id" --note "seen, no action needed" >"$ART/t6b.out" 2>&1
-  assert_eq "handled marks the change" "0" "$?"
-  assert_eq "nothing unhandled left" "0" "$(atm changes | grep -c . || true)"
-  assert_contains "handled note flashed" "seen, no action needed" "$(atm status --json)"
-  assert_contains "handled does not touch the buffer" "just a note, not for the agent" "$(buffer)"
+  wait_for "second change recorded" 100 in_changes "not for the agent"
+  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t6a.out" 2>&1
+  assert_eq "an unrelated push" "0" "$?"
+  assert_eq "the push did not read the change" "1" "$(unread)"
+  # reading the buffer with cat counts too
+  atm cat README.md >/dev/null
+  assert_eq "cat read it" "0" "$(unread)"
+  assert_eq "cat cleared its dot" "0" "$(dots atm-t6)"
+
+  # a read that raced the human's typing does not hide the newer text
+  remote atm-t6 'o'
+  remote atm-t6 'first half'
+  remote atm-t6 '<Esc>'
+  wait_for "third change recorded" 100 in_changes "first half"
+  local snapshot
+  snapshot="$(cat "$STATE/changes.json")"
+  remote atm-t6 'A'
+  remote atm-t6 ', second half'
+  remote atm-t6 '<Esc>'
+  wait_for "the change grew" 100 in_changes "second half"
+  python3 -c '
+import json, sys
+sys.path.insert(0, "python")
+import atm_core as core
+core.mark_read(core.find_dir(None), json.loads(sys.argv[1]))
+' "$snapshot"
+  assert_eq "an outdated read leaves the grown change unread" "1" "$(unread)"
   stop_nvim atm-t6
 }
 
 # ------------------------------------------------- :'<,'>AgentType asks
 t_ask() {
+  # :'<,'>AgentType is a change like any typed one, carrying a prompt
   start_nvim atm-t7 demo/README.md -c 'AgentType' || return 1
   remote atm-t7 ':13<CR>'
   remote atm-t7 'V'
   remote atm-t7 ':AgentType tighten this<CR>'
-  wait_for "ask recorded" 100 bash -c 'bin/atm requests | grep -q "tighten this"'
-  local req
-  req="$(atm requests | head -1)"
-  assert_eq "ask source is command" "command" "$(printf '%s' "$req" | jf source)"
-  assert_eq "ask carries the marked text" "Hello from the human." "$(printf '%s' "$req" | jf region.text)"
-  assert_eq "ask carries the region" "13 0 13 21" \
-    "$(printf '%s' "$req" | python3 -c 'import json,sys; r=json.load(sys.stdin)["region"]; print(r["line1"], r["col1"], r["line2"], r["col2"])')"
+  wait_for "ask recorded" 100 in_changes "tighten this"
+  assert_contains "the ask is announced" '"kind": "human_ask"' "$(atm notifications)"
+  assert_eq "the marked line carries a dot" "1" "$(dots atm-t7)"
+  local ch
+  ch="$(atm changes | head -1)"
+  assert_eq "ask carries its prompt" "tighten this" "$(printf '%s' "$ch" | jf prompt)"
+  assert_eq "ask carries the marked text" "Hello from the human." "$(printf '%s' "$ch" | jf text)"
+  assert_eq "ask carries the marked lines" "13 13" \
+    "$(printf '%s' "$ch" | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c["first"], c["last"])')"
   stop_nvim atm-t7
 
-  # without a mark the request carries where the cursor was
+  # without a range it is the cursor line; old visual marks are ignored
   start_nvim atm-t7b demo/README.md -c 'AgentType' || return 1
   remote atm-t7b ':13<CR>'
   remote atm-t7b 'V'
   remote atm-t7b '<Esc>'
   remote atm-t7b ':5<CR>'
   remote atm-t7b ':AgentType what is this<CR>'
-  wait_for "mark-less ask recorded" 100 bash -c 'bin/atm requests | grep -q "\"cursor\""'
-  req="$(atm requests | head -1)"
-  assert_eq "mark-less ask has no region (old visual marks are ignored)" "None" "$(printf '%s' "$req" | jf region)"
-  assert_eq "mark-less ask carries the cursor line number" "5" "$(printf '%s' "$req" | jf cursor.line)"
-  assert_eq "mark-less ask carries the cursor line text" "## Notes" "$(printf '%s' "$req" | jf cursor.text)"
-  assert_eq "mark-less ask carries its prompt" "what is this" "$(printf '%s' "$req" | jf prompt)"
+  wait_for "mark-less ask recorded" 100 in_changes "what is this"
+  ch="$(atm changes | head -1)"
+  assert_eq "mark-less ask is the cursor line" "## Notes" "$(printf '%s' "$ch" | jf text)"
+  assert_eq "mark-less ask carries its prompt" "what is this" "$(printf '%s' "$ch" | jf prompt)"
   stop_nvim atm-t7b
 }
 
@@ -297,13 +315,12 @@ t_buffers() {
   assert_not_contains "first buffer untouched" "documented." "$(atm cat README.md)"
   assert_contains "modified flag is published" "RECORDING.md (modified)" "$(atm buffers)"
 
-  # default target: the buffer of the latest request
+  # default target: the buffer the human changed last
   remote atm-t8 ':b README.md<CR>'
   remote atm-t8 ':AgentType look at this buffer<CR>'
-  wait_for "request for the first buffer" 100 bash -c \
-    'bin/atm requests | grep -q "look at this buffer"'
+  wait_for "a change in the first buffer" 100 in_changes "look at this buffer"
   atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t8b.out" 2>&1
-  assert_eq "push without --buffer goes to the buffer of the latest request" "0" "$?"
+  assert_eq "push without --buffer goes to the buffer changed last" "0" "$?"
   assert_contains "landed in the first buffer" "Hello from the agent." "$(atm cat README.md)"
 
   atm push --buffer nope.md --expect "a" --text "b" >"$ART/t8c.out" 2>&1
@@ -316,43 +333,18 @@ t_buffers() {
   stop_nvim atm-t8
 }
 
-# --------------------------------------------- requests close when answered
-t_requests_close() {
-  start_nvim atm-t9 demo/README.md -c 'AgentType' || return 1
-  remote atm-t9 ':1<CR>'
-  remote atm-t9 'V'
-  remote atm-t9 ':AgentType add an exclamation to the title<CR>'
-  wait_for "request recorded" 100 bash -c 'bin/atm requests | grep -q "exclamation"'
-  assert_eq "the request id is its event number" "2" "$(atm requests | head -1 | jf id)"
-  # answer the request: the write that replaces the marked text closes it
-  atm push --expect "# agent-type-with-me demo document" \
-    --text "# agent-type-with-me demo document!" >"$ART/t9a.out" 2>&1
-  assert_eq "the write answers the marked request" "0" "$?"
-  assert_contains "title changed" "demo document!" "$(line 1)"
-  assert_eq "no open requests left" "0" "$(atm requests | grep -c . || true)"
-  assert_eq "answered request still listed with --all" "1" "$(atm requests --all | grep -c .)"
-  assert_eq "answered request is closed" "False" "$(atm requests --all | head -1 | jf open)"
-  assert_eq "state counts open requests" "0" "$(atm status --json | jget requests_open)"
-  stop_nvim atm-t9
-
-  # --request scopes an otherwise ambiguous quote to the request's text
-  start_nvim atm-t9b demo/RECORDING.md -c 'AgentType' || return 1
-  remote atm-t9b ':5<CR>'
-  remote atm-t9b 'V'
-  remote atm-t9b ':AgentType rewrite the intro<CR>'
-  wait_for "request with a marked region" 100 bash -c 'bin/atm requests | grep -q "rewrite the intro"'
-  local id
-  id="$(atm requests | head -1 | jf id)"
-  atm push --expect "The" --text "A" >"$ART/t9b.out" 2>&1
-  assert_eq "an ambiguous quote is refused without --request" "1" "$?"
-  assert_contains "refusal names the ambiguity" "ambiguous_text" "$(cat "$ART/t9b.out")"
-  atm push --request "$id" --expect "The" --text "A" >"$ART/t9c.out" 2>&1
-  assert_eq "the same quote is unique inside the request" "0" "$?"
-  assert_eq "scoped write landed in the marked line" "A service exposes a JSON API." \
+# --------------------------------------------- a quote must be unique
+t_ambiguous() {
+  start_nvim atm-t9 demo/RECORDING.md -c 'AgentType' || return 1
+  atm push --expect "The" --text "A" >"$ART/t9a.out" 2>&1
+  assert_eq "an ambiguous quote is refused" "1" "$?"
+  assert_contains "refusal names the ambiguity" "ambiguous_text" "$(cat "$ART/t9a.out")"
+  atm push --expect "The service" --text "A service" >"$ART/t9b.out" 2>&1
+  assert_eq "quoting more makes it unique" "0" "$?"
+  assert_eq "the write landed there" "A service exposes a JSON API." \
     "$(atm cat RECORDING.md | sed -n 5p)"
-  assert_contains "other occurrence untouched" "The legacy flag" "$(atm cat RECORDING.md)"
-  assert_eq "the write answered the request" "0" "$(atm requests | grep -c . || true)"
-  stop_nvim atm-t9b
+  assert_contains "the other occurrence is untouched" "The legacy flag" "$(atm cat RECORDING.md)"
+  stop_nvim atm-t9
 }
 
 # ------------------------------------------------------------- atm wait
@@ -461,34 +453,17 @@ t_note() {
   assert_eq "note limit published in state" "80" \
     "$(atm status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["limits"]["note_bytes"])')"
 
-  # the handled op flashes its own note, and never touches the buffer
-  remote atm-t14 ':3<CR>'
-  remote atm-t14 'A'
-  remote atm-t14 ' (edited by the human)'
-  remote atm-t14 '<Esc>'
-  wait_for "the human's edit is an unhandled change" 100 bash -c \
-    'bin/atm changes | grep -q "edited by the human"'
-  local id
-  id="$(atm changes | head -1 | jf id)"
-  atm handled --id "$id" --note "read it, nothing to do" >"$ART/t14c.out" 2>&1
-  assert_eq "handled with a note" "0" "$?"
-  assert_contains "handled note flashed" "read it, nothing to do" "$(atm status --json)"
-  assert_eq "nothing unhandled left" "0" "$(atm changes | grep -c . || true)"
-  assert_contains "handled did not touch the buffer" "(edited by the human)" "$(buffer)"
-
-  # a request answered with only a note: closed, buffer untouched, note kept
-  remote atm-t14 ':AgentType what does line 3 say?<CR>'
-  wait_for "the question is a request" 100 bash -c 'bin/atm requests | grep -q "line 3"'
+  # a comment alone can be the whole answer: nothing is typed
   local before
   before="$(buffer)"
-  atm handled --request "$(atm requests | head -1 | jf id)" --note "it greets the reader"     >"$ART/t14d.out" 2>&1
-  assert_eq "a request answered with only a note" "0" "$?"
-  assert_eq "no open requests left" "0" "$(atm requests | grep -c . || true)"
+  atm note "it greets the reader" >"$ART/t14c.out" 2>&1
+  assert_eq "a note-only answer" "0" "$?"
   assert_eq "a note-only answer leaves the buffer as it was" "$before" "$(buffer)"
-  assert_contains "the answer stays readable in :messages" "agent: it greets the reader"     "$(docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp/atm-home atm-t14 \
-      nvim --server "$SOCK" --remote-expr 'execute("messages")')"
-  atm handled --request 999 --note "x" >"$ART/t14e.out" 2>&1
-  assert_contains "an unknown request is refused" "no_such_request" "$(cat "$ART/t14e.out")"
+  assert_eq "the comment is shown" "it greets the reader" "$(atm status --json | jf note.text)"
+  assert_contains "the comment stays readable in :messages" "agent: it greets the reader" \
+    "$(rexpr atm-t14 'execute("messages")')"
+  atm note "$(python3 -c 'print("x" * 81)')" >"$ART/t14d.out" 2>&1
+  assert_contains "an oversized comment is refused" "too_large" "$(cat "$ART/t14d.out")"
   stop_nvim atm-t14
 }
 
@@ -508,10 +483,10 @@ t_limits() {
   remote atm-t15 ':AgentType two buffers now<CR>'
   wait_for "second buffer shared" 100 bash -c 'bin/atm buffers | grep -q RECORDING'
   atm push --expect "Hello from the human." --text "x" >"$ART/t15c.out" 2>&1
-  assert_eq "without --buffer the write targets the latest request's buffer" "1" "$?"
+  assert_eq "without --buffer the write targets the buffer changed last" "1" "$?"
   assert_contains "so text of the other buffer is not found there" "stale_text" "$(cat "$ART/t15c.out")"
   atm push --expect "Errors come back as plain text" --text "Errors come back as JSON" >"$ART/t15d.out" 2>&1
-  assert_eq "text of the request's buffer is found" "0" "$?"
+  assert_eq "text of that buffer is found" "0" "$?"
   assert_contains "landed in that buffer" "come back as JSON" "$(atm cat RECORDING.md)"
   stop_nvim atm-t15
 }
@@ -572,7 +547,7 @@ calls = [
     call(2, "atm_push", {"expect": "Hello from the human.", "text": "via mcp", "note": "via mcp"}),
     call(3, "atm_cat", {"buffer": "README.md"}),
     call(4, "atm_changes", {}),
-    call(5, "atm_handled", {"all": True, "note": "nothing pending"}),
+    call(5, "atm_note", {"note": "nothing pending"}),
     call(6, "atm_push", {"expect": "not there", "text": "x"}),
 ]
 proc = subprocess.run(
@@ -584,12 +559,12 @@ info = replies[0]["result"]
 # the server teaches the agent to listen and judge, not just to write
 assert "Listen first, act second" in info["instructions"], info
 tools = {t["name"] for t in replies[9]["result"]["tools"]}
-assert tools == {"atm_status", "atm_buffers", "atm_cat", "atm_requests", "atm_changes",
-                 "atm_handled", "atm_push", "atm_type", "atm_wait"}, tools
+assert tools == {"atm_status", "atm_buffers", "atm_cat", "atm_changes", "atm_note",
+                 "atm_push", "atm_type", "atm_wait"}, tools
 assert "README.md" in replies[1]["result"]["content"][0]["text"], replies[1]
 assert json.loads(replies[2]["result"]["content"][0]["text"])["ok"] is True, replies[2]
 assert "via mcp" in replies[3]["result"]["content"][0]["text"], replies[3]
-assert "no open changes" in replies[4]["result"]["content"][0]["text"], replies[4]
+assert "no unread changes" in replies[4]["result"]["content"][0]["text"], replies[4]
 assert json.loads(replies[5]["result"]["content"][0]["text"])["ok"] is True, replies[5]
 assert replies[6]["result"].get("isError") is True, replies[6]
 assert "stale_text" in replies[6]["result"]["content"][0]["text"], replies[6]
@@ -783,7 +758,7 @@ EOF2
   assert_eq "no session before the ask" "3" "$(atm status >/dev/null 2>&1; printf '%s' "$?")"
   remote atm-t20f ':AgentType is this the demo file?<CR>'
   wait_for "the ask started the session" 100 bash -c 'bin/atm status >/dev/null 2>&1'
-  wait_for "the ask was recorded" 100 bash -c 'bin/atm requests | grep -q "demo file"'
+  wait_for "the ask was recorded" 100 in_changes "demo file"
   stop_nvim atm-t20f
 }
 
@@ -819,7 +794,7 @@ t_view_kept() {
   stop_nvim atm-t21
 }
 
-SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_requests_close t_wait t_undo t_stop t_note t_limits t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd t_view_kept)
+SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_ambiguous t_wait t_undo t_stop t_note t_limits t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd t_view_kept)
 # run_tests.sh t_push t_view_kept — only those scenarios
 if [ "$#" -gt 0 ]; then
   SCENARIOS=("$@")

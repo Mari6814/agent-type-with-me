@@ -26,10 +26,10 @@ caption() { # what the gif's caption bar says from now on ("you: …" / "agent: 
   printf '%s' "$*" >"$REPO/tmp/rec-caption"
 }
 
-wait_change() { # $1 = text the human finished typing (an unhandled change holds it)
+wait_change() { # $1 = text the human finished typing (a change holds it)
   local i
   for i in $(seq 1 300); do
-    if bin/atm changes 2>/dev/null | grep -qF -- "$1"; then
+    if grep -qF -- "$1" "$STATE/changes.json" 2>/dev/null; then
       return 0
     fi
     sleep 0.1

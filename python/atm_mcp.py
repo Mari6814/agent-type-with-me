@@ -4,8 +4,8 @@ One tool per CLI command. Every tool runs the same `atm` entry point this
 server was started by, so the MCP surface cannot drift from the binary: what
 a tool does is exactly `atm <command> ...`.
 
-    atm_status, atm_buffers, atm_cat, atm_requests, atm_changes,
-    atm_handled, atm_push, atm_type, atm_wait
+    atm_status, atm_buffers, atm_cat, atm_changes, atm_push, atm_type,
+    atm_note, atm_wait
 
 Register it with your harness yourself if you want MCP (the session briefing
 in AGENT.md names the tool path), or run `atm install-mcp` once to write the
@@ -47,25 +47,23 @@ tools read them and type into them. Files on disk are never written.
    wait right away. Keep exactly one wait running until the session stops
    (a session_stop event). Do not poll with short timeouts, and never edit
    unasked.
-3. Every human change is an unhandled change: atm_changes lists them with
-   their text (atm_cat has the whole live buffer). A wait returns while the
-   human may still be typing: when the text looks unfinished, wait again
-   before acting. Comments have no fixed style: read what they wrote and
-   judge whether it is directed at you — an instruction, a question, a note
-   about the text.
+3. Why you have this access: not to go and do things, but to wait for
+   edits in the buffer that are meant for you. When a wait returns, read
+   what changed: atm_changes lists the human's changes since you last
+   looked, with their text — and a prompt when they marked lines with
+   :'<,'>AgentType (atm_cat has the whole live buffer). Reading clears the
+   dots the human sees on lines you have not read yet; there is nothing to
+   close or mark. A wait returns while the human may still be typing: when
+   the text looks unfinished, wait again before acting. Comments have no
+   fixed style: judge whether a change is meant for you — an instruction,
+   a question, a note about the text — or just the human writing.
 4. Act only when it is clear what to do, and do exactly that: atm_push
    replaces quoted text (it must appear exactly once; the old text goes at
-   once and the new text is typed live — answers included, you reply in the
-   buffer), atm_type continues a write. Keep each write paragraph-sized.
-   A short note (at most 80 chars) is shown to the human with every write.
-   Answer the way that fits: type the answer or edit into the buffer with a
-   note saying what you did — or, for a short reply that needs no change to
-   the text, answer with only the note: atm_handled with the change id (or
-   request) and the note.
-5. Mark what you processed: atm_handled with the change id (or all) once you
-   acted on a change or decided it needs no action. A push that replaces
-   the changed text handles it automatically.
-6. A failed call explains itself: stale_text means the human edited that
+   once and the new text is typed live), atm_type continues a write. Keep
+   each write paragraph-sized. Answer the way that fits: in the text, with
+   a short note (at most 80 chars) saying what you did — or, when nothing
+   in the text needs to change, with only a comment: atm_note.
+5. A failed call explains itself: stale_text means the human edited that
    text first (run atm_cat again); interrupted_by_human means they typed
    inside the text you were writing (re-read and write again).
 
@@ -92,7 +90,7 @@ def next_step(name: str, code: int, text: str, binary: str = "atm") -> str | Non
             event = {}
         if isinstance(event, dict) and event.get("kind") == "session_stop":
             return "next: the session stopped — stop waiting."
-        return f"next: read it (atm_changes, atm_requests), act if it is clear, then {background}."
+        return f"next: read it (atm_changes), act if it is meant for you, then {background}."
     return None
 
 
@@ -100,13 +98,13 @@ _DIR = {"type": "string", "description": "session dir (default: the project's ow
 _BUFFER = {"type": "string", "description": "which buffer: its number, file name or path"}
 _NOTE = {
     "type": "string",
-    "description": "short comment flashed to the human in the status bar (at most 80 chars)",
+    "description": "short comment shown to the human in the status line (at most 80 chars)",
 }
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "atm_status",
-        "description": "Live session state: buffers, unhandled changes, agent position. "
+        "description": "Live session state: buffers, unread changes, agent position. "
         "When the session is live, start a background wait at once (see atm_wait).",
         "inputSchema": {"type": "object", "properties": {"dir": _DIR}},
     },
@@ -122,53 +120,37 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {"buffer": _BUFFER, "dir": _DIR}},
     },
     {
-        "name": "atm_requests",
-        "description": "What the human marked and sent with :'<,'>AgentType. "
-        "Open requests first unless all is true.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"all": {"type": "boolean"}, "dir": _DIR},
-        },
-    },
-    {
         "name": "atm_changes",
-        "description": "The human's buffer changes, oldest first, with their text — "
-        "unhandled ones only, unless all is true. Comments have no fixed style: "
-        "read them and judge whether one is directed at you.",
+        "description": "What the human changed since you last looked, oldest first, "
+        "with the text (and the prompt of a :'<,'>AgentType). Reading clears the "
+        "human's dots on those lines; all=true lists the ones you read before too. "
+        "Comments have no fixed style: judge whether a change is meant for you.",
         "inputSchema": {
             "type": "object",
             "properties": {"all": {"type": "boolean"}, "dir": _DIR},
         },
     },
     {
-        "name": "atm_handled",
-        "description": "Mark one change handled (pass id), close one request (pass "
-        "request) or everything open (pass all). Use it once you acted or decided "
-        "no action is needed. With a note it is an answer of its own: the note is "
-        "shown to the human and the buffer stays untouched.",
+        "name": "atm_note",
+        "description": "Show the human a comment in the status line; nothing is typed. "
+        "Answer this way when nothing in the text needs to change.",
         "inputSchema": {
             "type": "object",
-            "properties": {
-                "id": {"type": "integer"},
-                "request": {"type": "integer"},
-                "all": {"type": "boolean"},
-                "note": _NOTE,
-                "dir": _DIR,
-            },
+            "properties": {"note": _NOTE, "timeout": {"type": "number"}, "dir": _DIR},
+            "required": ["note"],
         },
     },
     {
         "name": "atm_push",
-        "description": "Replace text in a live buffer. `expect` must appear exactly once "
-        "(or once inside `request`); it is removed at once and `text` is typed live. "
-        "Answers go into the buffer the same way.",
+        "description": "Replace text in a live buffer. `expect` must appear exactly once; "
+        "it is removed at once and `text` is typed live. Answers in the text go the "
+        "same way.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "expect": {"type": "string"},
                 "text": {"type": "string"},
                 "buffer": _BUFFER,
-                "request": {"type": "integer"},
                 "note": _NOTE,
                 "timeout": {"type": "number"},
                 "dir": _DIR,
@@ -213,9 +195,8 @@ TOOL_COMMANDS = {
     "atm_status": "status",
     "atm_buffers": "buffers",
     "atm_cat": "cat",
-    "atm_requests": "requests",
     "atm_changes": "changes",
-    "atm_handled": "handled",
+    "atm_note": "note",
     "atm_push": "push",
     "atm_type": "type",
     "atm_wait": "wait",
@@ -223,26 +204,24 @@ TOOL_COMMANDS = {
 
 
 def _tool_flags(name: str, args: dict[str, Any]) -> list[str]:
-    """Return the flag-shaped part of a tool call: --json, --all, --id."""
+    """Return the flag-shaped part of a tool call: --json, --all."""
     if name == "atm_status":
         return ["--json"]
-    out: list[str] = []
-    if name in ("atm_requests", "atm_changes", "atm_handled") and args.get("all"):
-        out.append("--all")
-    elif name == "atm_handled" and "id" in args:
-        out += ["--id", str(int(args["id"]))]
-    return out
+    if name == "atm_changes" and args.get("all"):
+        return ["--all"]
+    return []
 
 
 def _tool_values(name: str, args: dict[str, Any]) -> list[str]:
     """Return the --key value part of a tool call, in the order the CLI accepts."""
     out: list[str] = []
-    if name == "atm_cat" and "buffer" in args:
-        out.append(str(args["buffer"]))
+    positional = {"atm_cat": "buffer", "atm_note": "note", "atm_type": "text"}.get(name)
+    if positional and positional in args:
+        out.append(str(args[positional]))
     for key in ("buffer", "expect", "text", "note"):
-        if key in args and not (name == "atm_cat" and key == "buffer"):
+        if key in args and key != positional:
             out += ["--" + key, str(args[key])]
-    for key in ("request", "after"):
+    for key in ("after",):
         if key in args:
             out += ["--" + key, str(int(args[key]))]
     for key in ("timeout", "dir"):

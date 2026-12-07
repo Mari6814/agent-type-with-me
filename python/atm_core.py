@@ -14,14 +14,14 @@ session anywhere under type-with-me/ is used instead.
     buffers/<nr>.txt     -> live text of each shared buffer (unsaved edits too)
     req-%06d.json        <- {seq, nonce, op, args, echo}   (one in flight at a time)
     resp-%06d.json       -> {seq, echo, ok, revision?, error?, detail?}
-    notifications.jsonl  -> human events: edits, requests, session
-    requests.json        -> [{id, prompt, region?, cursor, open, ...}]
-    changes.json         -> [{id, buffer, first, last, text, open, ...}] human edits
+    notifications.jsonl  -> human events: edits, asks, session
+    changes.json         -> [{id, buffer, first, last, text, prompt?, unread, version}]
 
 Ops (text is the address; the agent never sends a position):
-    push    {expect, text, buf?, request?, note?}  replace text that must match once
-    type    {text, buf?, note?}                    keep typing where a write ended
-    handled {id | all, note?}                      mark a human change processed
+    push    {expect, text, buf?, note?}   replace text that must match once
+    type    {text, buf?, note?}           keep typing where a write ended
+    note    {note}                        a comment for the human, nothing typed
+    read    {changes: [{id, version}]}    the agent read these (their dots go)
 
 A request carries the CURRENT nonce (read here for the agent) and a random
 `echo` id that the response must copy, so a response can only ever be matched
@@ -39,7 +39,7 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -48,7 +48,6 @@ log = logging.getLogger("atm")
 
 STATE = "state.json"
 NOTIFICATIONS = "notifications.jsonl"
-REQUESTS = "requests.json"
 CHANGES = "changes.json"
 APP_DIRNAME = "type-with-me"
 SERVER_NAME = "agent-type"
@@ -282,9 +281,8 @@ def push(
 ) -> dict[str, Any]:
     """Replace `expect` (must be in the buffer exactly once) with `text`.
 
-    `extra` narrows the call: {"buf": nr} picks the buffer, {"request": id}
-    requires the match to lie inside that request's text, and {"note": str}
-    is a short comment nvim flashes to the human while the write runs.
+    `extra` narrows the call: {"buf": nr} picks the buffer, and {"note": str}
+    is a short comment shown to the human with the write.
     """
     if not expect:
         raise AtmError("edit rejected: bad_arg_expect — quote the text to replace with --expect")
@@ -312,48 +310,37 @@ def type_text(
     return raise_on_reject(submit(d, "type", args, timeout=timeout))
 
 
-def handled(
-    d: Path,
-    *,
-    change: int | Literal["all"] | None = None,
-    request: int | None = None,
-    note: str | None = None,
-    timeout: float = 15.0,
-) -> dict[str, Any]:
-    """Mark one human change or request (by id), or everything open ("all"), as processed.
-
-    `note` is a short comment shown to the human — on its own, a whole answer.
-    """
-    args: dict[str, Any] = {}
-    if change == "all":
-        args["all"] = True
-    elif change is not None:
-        args["id"] = int(change)
-    if request is not None:
-        args["request"] = int(request)
-    if note is not None:
-        args["note"] = note
-    return raise_on_reject(submit(d, "handled", args, timeout=timeout))
+def note(d: Path, text: str, *, timeout: float = 15.0) -> dict[str, Any]:
+    """Show the human a comment (at most 80 bytes) without touching the text."""
+    if not text:
+        raise AtmError("edit rejected: bad_arg_note — pass the comment")
+    return raise_on_reject(submit(d, "note", {"note": text}, timeout=timeout))
 
 
-def changes(d: Path, *, include_closed: bool = False) -> list[dict[str, Any]]:
-    """Return the human's buffer changes, oldest first (open ones by default)."""
+def changes(d: Path, *, include_read: bool = False) -> list[dict[str, Any]]:
+    """Return the human's changes, oldest first (the unread ones by default)."""
     path = d / CHANGES
     if not path.is_file():
         return []
     out = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(out, list):
         return []
-    return [c for c in out if include_closed or c.get("open")]
+    return [c for c in out if include_read or c.get("unread")]
 
 
-def requests(d: Path, *, include_closed: bool = False) -> list[dict[str, Any]]:
-    """Return the human's requests, oldest first (open ones only by default)."""
-    path = d / REQUESTS
-    if not path.is_file():
-        return []
-    out = json.loads(path.read_text(encoding="utf-8"))
-    return [r for r in out if include_closed or r.get("open")]
+def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float = 5.0) -> None:
+    """Tell nvim the agent read these changes, so their dots go.
+
+    Best effort: the agent has the text either way, so a session that does
+    not answer in time costs nothing but the dots.
+    """
+    unread = [{"id": c["id"], "version": c.get("version")} for c in found if c.get("unread")]
+    if not unread:
+        return
+    try:
+        submit(d, "read", {"changes": unread}, timeout=timeout)
+    except (AtmError, OSError) as exc:
+        log.debug("could not mark changes read: %s", exc)
 
 
 def notifications(d: Path, after: int = 0) -> list[dict[str, Any]]:
@@ -384,8 +371,8 @@ def notification_count(d: Path) -> int:
 def wait(d: Path, after: int, timeout: float | None = None) -> dict[str, Any]:
     """Block until a notification with n > after appears and return it.
 
-    Every human event counts: an edit, a request,
-    the session stopping. Without `timeout` this waits indefinitely.
+    Every human event counts: an edit, an ask, the session stopping.
+    Without `timeout` this waits indefinitely.
     """
     deadline = time.monotonic() + timeout if timeout else None
     while True:
