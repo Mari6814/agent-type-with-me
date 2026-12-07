@@ -115,7 +115,8 @@ class EnvIsolatedTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self._saved_cwd = Path.cwd()
         self._tmp = tempfile.TemporaryDirectory(prefix="atm-test.")
-        self.root = Path(self._tmp.name)
+        # resolved: on macOS the temp dir is a /var -> /private/var symlink
+        self.root = Path(self._tmp.name).resolve()
         self.project = self.root / "project"
         (self.project / ".git").mkdir(parents=True)
         self._env = mock.patch.dict(
@@ -495,6 +496,59 @@ class TestInstallMcp(unittest.TestCase):
             core.install_mcp(self.root, self.binary, harness="vscode")
 
 
+class TestUninstallMcp(unittest.TestCase):
+    """uninstall_mcp removes exactly what install_mcp added."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="atm-uninstall.")
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        self.binary = REPO / "bin" / "atm"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_fresh_install_is_removed_completely(self) -> None:
+        core.install_mcp(self.root, self.binary)
+        summary = core.uninstall_mcp(self.root)
+        self.assertEqual(
+            summary["files"], [".mcp.json", ".claude/settings.json", ".opencode/opencode.json"]
+        )
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_unrelated_config_survives(self) -> None:
+        (self.root / ".mcp.json").write_text(
+            json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8"
+        )
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": {"allow": ["Bash(ls)"]}, "model": "m"}), encoding="utf-8"
+        )
+        (self.root / ".claude" / "other.md").write_text("keep", encoding="utf-8")
+        core.install_mcp(self.root, self.binary, harness="claude")
+        core.uninstall_mcp(self.root)
+        mcp_json = json.loads((self.root / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(mcp_json, {"mcpServers": {"other": {"command": "x"}}})
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(settings, {"permissions": {"allow": ["Bash(ls)"]}, "model": "m"})
+        self.assertTrue((self.root / ".claude" / "other.md").is_file())
+
+    def test_idempotent_and_harness_scoped(self) -> None:
+        core.install_mcp(self.root, self.binary)
+        self.assertEqual(
+            core.uninstall_mcp(self.root, harness="opencode")["files"],
+            [".opencode/opencode.json"],
+        )
+        self.assertTrue((self.root / ".mcp.json").is_file())
+        self.assertFalse((self.root / ".opencode").exists())
+        core.uninstall_mcp(self.root)
+        self.assertEqual(core.uninstall_mcp(self.root)["files"], [])
+
+    def test_unknown_harness_is_refused(self) -> None:
+        with self.assertRaises(core.AtmError):
+            core.uninstall_mcp(self.root, harness="vscode")
+
+
 class TestFeed(EnvIsolatedTestCase):
     def test_requests_reads_open_ones_by_default(self) -> None:
         write_json(
@@ -629,6 +683,15 @@ class TestCli(EnvIsolatedTestCase):
         parser = atm_cli.build_parser()
         with self.assertRaises(SystemExit):
             parser.parse_args(["install-mcp", "--harness", "vscode"])
+
+    def test_uninstall_mcp_cli(self) -> None:
+        root = self.root / "unwirerepo"
+        root.mkdir()
+        self._run(["install-mcp", "--root", str(root)])
+        code, out = self._run(["uninstall-mcp", "--root", str(root)])
+        self.assertEqual(code, 0)
+        self.assertEqual(len(json.loads(out)["files"]), 3)
+        self.assertEqual(list(root.iterdir()), [])
 
     def test_install_mcp_defaults_to_this_projects_git_root(self) -> None:
         sub = self.project / "sub" / "dir"

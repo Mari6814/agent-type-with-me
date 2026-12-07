@@ -750,6 +750,11 @@ print("claude wiring ok")
 EOF
   assert_eq "claude wiring verified" "0" "$?"
   assert_contains "claude wiring evidence" "claude wiring ok" "$(cat "$ART/t20a.out")"
+  # stopping the session removes the wiring again
+  remote atm-t20 ':AgentTypeStop<CR>'
+  wait_for "stop removed the claude wiring" 100 test ! -e "$STATE/mcp-claude/.mcp.json"
+  assert_eq "stop removed .claude/settings.json" "no" \
+    "$([ -e "$STATE/mcp-claude/.claude" ] && echo yes || echo no)"
   stop_nvim atm-t20
 
   # (c) auto-detection: an .opencode dir (and nothing claude) -> opencode only

@@ -471,3 +471,71 @@ def install_mcp(root: Path, binary: Path, harness: str = "all") -> dict[str, Any
         written.append(".opencode/opencode.json")
 
     return {"root": str(root), "harness": harness, "files": written, "command": str(binary)}
+
+
+def _prune_empty(obj: dict[str, Any], *keys: str) -> None:
+    """Drop the nested containers along `keys` that ended up empty."""
+    if not keys:
+        return
+    child = obj.get(keys[0])
+    if isinstance(child, dict):
+        _prune_empty(child, *keys[1:])
+    if child in ({}, []):
+        del obj[keys[0]]
+
+
+def _save_or_remove(path: Path, obj: dict[str, Any]) -> None:
+    """Write `obj` back, or remove the file (and its now-empty dir) when empty."""
+    if obj:
+        _write_json_object(path, obj)
+        return
+    path.unlink()
+    parent = path.parent
+    if parent.name in (".claude", ".opencode") and not any(parent.iterdir()):
+        parent.rmdir()
+
+
+def uninstall_mcp(root: Path, harness: str = "all") -> dict[str, Any]:
+    """Undo install_mcp: remove the `agent-type` entries from the project `root`.
+
+    Only what install_mcp adds is removed — the server entry and the tool
+    allowlist rule; unrelated servers and settings stay. A file left holding
+    nothing (and a .claude/.opencode dir left empty) is deleted. Files that do
+    not exist or hold no entry are skipped, so this is idempotent.
+    """
+    if harness not in ("claude", "opencode", "all"):
+        raise AtmError(f"unknown harness {harness!r}: claude, opencode or all")
+    root = Path(root)
+    changed: list[str] = []
+
+    if harness in ("claude", "all"):
+        mcp_path = root / ".mcp.json"
+        mcp_json = _read_json_object(mcp_path)
+        servers = mcp_json.get("mcpServers")
+        if isinstance(servers, dict) and SERVER_NAME in servers:
+            del servers[SERVER_NAME]
+            _prune_empty(mcp_json, "mcpServers")
+            _save_or_remove(mcp_path, mcp_json)
+            changed.append(".mcp.json")
+
+        settings_path = root / ".claude" / "settings.json"
+        settings = _read_json_object(settings_path)
+        allow = settings.get("permissions", {}).get("allow")
+        rule = f"mcp__{SERVER_NAME}"
+        if isinstance(allow, list) and rule in allow:
+            allow[:] = [r for r in allow if r != rule]
+            _prune_empty(settings, "permissions", "allow")
+            _save_or_remove(settings_path, settings)
+            changed.append(".claude/settings.json")
+
+    if harness in ("opencode", "all"):
+        oc_path = root / ".opencode" / "opencode.json"
+        oc_json = _read_json_object(oc_path)
+        oc_servers = oc_json.get("mcp", {}).get("servers")
+        if isinstance(oc_servers, dict) and SERVER_NAME in oc_servers:
+            del oc_servers[SERVER_NAME]
+            _prune_empty(oc_json, "mcp", "servers")
+            _save_or_remove(oc_path, oc_json)
+            changed.append(".opencode/opencode.json")
+
+    return {"root": str(root), "harness": harness, "files": changed}

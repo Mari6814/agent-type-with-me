@@ -73,6 +73,7 @@ local S = {
   anchor_ns = nil, -- positions that must survive redraws
   traffic = {},
   debug = nil,
+  mcp = nil, -- {root, harness}: what :AgentTypeMcp wired; removed on stop
   typing_ms = 25,
   typing_cap_ms = 700,
   drip = nil, -- the write being typed right now
@@ -1753,6 +1754,16 @@ function M.stop(reason, opts)
   for _, buf in ipairs(shared_buffers()) do
     unshare_buffer(buf)
   end
+  -- the MCP lives as long as the session: unwire what :AgentTypeMcp wired
+  if S.mcp then
+    local cli = util.plugin_root() .. "/bin/atm"
+    local out =
+      vim.fn.system({ cli, "uninstall-mcp", "--root", S.mcp.root, "--harness", S.mcp.harness })
+    if vim.v.shell_error ~= 0 then
+      vim.notify("agent_type: uninstall-mcp failed: " .. vim.trim(out), vim.log.levels.WARN)
+    end
+    S.mcp = nil
+  end
   local dir = S.dir
   S.active = false
   S.interrupted = false
@@ -1853,7 +1864,16 @@ function M.mcp(arg)
     vim.notify("agent_type: install-mcp failed: " .. vim.trim(out), vim.log.levels.ERROR)
     return false
   end
-  vim.notify("agent_type: mcp registered (" .. which .. ") in " .. root)
+  -- remember it, widening an earlier registration in the same root
+  if S.mcp and S.mcp.root == root and S.mcp.harness ~= which then
+    which = "all"
+  elseif S.mcp and S.mcp.root ~= root then
+    vim.fn.system({ cli, "uninstall-mcp", "--root", S.mcp.root, "--harness", S.mcp.harness })
+  end
+  S.mcp = { root = root, harness = which }
+  vim.notify(
+    "agent_type: mcp registered (" .. which .. ") in " .. root .. " until the session stops"
+  )
   return true
 end
 

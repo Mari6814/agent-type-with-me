@@ -86,9 +86,12 @@ does the same. Either way the configs land in the git root — `.mcp.json`
 and a tool allowlist for claude code, `.opencode/opencode.json` for
 opencode — each pointing at this plugin's `atm`, started from the project
 root so the agent is scoped to this project's session automatically.
-Idempotent; unrelated config is preserved. The written files hold absolute
-paths for this machine, so they are gitignored: every machine runs the
-command once.
+Idempotent; unrelated config is preserved. The MCP registered by
+`:AgentTypeMcp` lives as long as the session: `:AgentTypeStop` (or quitting
+nvim) removes exactly those entries again — unrelated servers and settings
+stay, and a file or `.claude`/`.opencode` dir left empty is deleted. From a
+shell, `atm uninstall-mcp` does the same. The written files hold absolute
+paths for this machine, so they are gitignored.
 
 ## Using it
 
@@ -101,7 +104,7 @@ Human side:
 | `:AgentTypeAsk [prompt]`     | ask about the **marked text** (or the cursor line); starts the session |
 | `:AgentTypeMode auto`        | switch between review/auto                                |
 | `:AgentTypeStatus`           | shared buffers, open requests, unhandled changes          |
-| `:AgentTypeStop`             | end the session; undoes a write still in progress (`!` keeps it) |
+| `:AgentTypeStop`             | end the session and remove the MCP it registered; undoes a write still in progress (`!` keeps it) |
 
 Start a session, then tell your agent in the other window that it has
 started. With `atm install-mcp` run once, the agent's harness already knows

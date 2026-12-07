@@ -14,6 +14,7 @@ Text is the address, the agent never sends a position:
     atm type "more words "                    # keep typing where a push ended
     atm handled --id N | --all                # mark a change processed
     atm install-mcp                           # wire opencode & claude in this repo
+    atm uninstall-mcp                         # remove that wiring again
 
 `push` only goes through when the expected text is in the buffer exactly as
 quoted: if the human edited it first, the call fails with stale_text and the
@@ -200,6 +201,13 @@ def handle_install_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def handle_uninstall_mcp(args: argparse.Namespace) -> int:
+    """Remove the agent-type MCP entries from the project root."""
+    root = Path(args.root) if args.root else core.project_root(Path.cwd())
+    print(json.dumps(core.uninstall_mcp(root, harness=args.harness), indent=2))
+    return 0
+
+
 def handle_wait(args: argparse.Namespace) -> int:
     """Block until the next human event; print it as JSON."""
     d = core.find_dir(args.dir)
@@ -329,7 +337,7 @@ def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None
 
 
 def _misc_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
-    """notifications, state-dir, sessions, install-mcp, mcp."""
+    """notifications, state-dir, sessions, install-mcp, uninstall-mcp, mcp."""
     p = sub.add_parser("notifications", help="print all events as JSON lines")
     p.add_argument("--after", type=int, default=0, help="only events with n > after")
     _session_dir_option(p)
@@ -355,6 +363,20 @@ def _misc_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
         help="which harness to wire (default: all)",
     )
     p.set_defaults(func=handle_install_mcp)
+
+    p = sub.add_parser(
+        "uninstall-mcp", help="remove the MCP entries install-mcp wrote into the project root"
+    )
+    p.add_argument(
+        "--root", type=Path, default=None, help="project root (default: this project's git root)"
+    )
+    p.add_argument(
+        "--harness",
+        choices=["claude", "opencode", "all"],
+        default="all",
+        help="which harness to unwire (default: all)",
+    )
+    p.set_defaults(func=handle_uninstall_mcp)
 
     p = sub.add_parser("mcp", help="serve the same commands over MCP (stdio)")
     p.set_defaults(func=handle_mcp)
