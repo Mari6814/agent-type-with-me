@@ -14,7 +14,7 @@ session anywhere under type-with-me/ is used instead.
     buffers/<nr>.txt     -> live text of each shared buffer (unsaved edits too)
     req-%06d.json        <- {seq, nonce, op, args, echo}   (one in flight at a time)
     resp-%06d.json       -> {seq, echo, ok, revision?, error?, detail?}
-    notifications.jsonl  -> human events: edits, requests, session, review
+    notifications.jsonl  -> human events: edits, requests, session
     requests.json        -> [{id, prompt, region?, cursor, open, ...}]
     changes.json         -> [{id, buffer, first, last, text, open, ...}] human edits
 
@@ -39,7 +39,7 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,7 +67,7 @@ class NoSessionError(AtmError):
 
 
 class SubmitTimeoutError(AtmError):
-    """nvim did not answer in time (stopped, or review mode is waiting)."""
+    """nvim did not answer in time (stopped or busy)."""
 
     exit_code = 2
 
@@ -148,7 +148,7 @@ def find_dir(explicit: str | os.PathLike[str] | None = None) -> Path:
         listing = ", ".join(str(p) for p, _ in active)
         raise NoSessionError(f"several sessions are active ({listing}); pass --dir to choose one")
     raise NoSessionError(
-        "no active session — start one with :AgentTypeStart in the nvim window "
+        "no active session — start one with :AgentType in the nvim window "
         "(or pass --dir / set $ATM_DIR)"
     )
 
@@ -315,20 +315,22 @@ def type_text(
 def handled(
     d: Path,
     *,
-    change: int | None = None,
-    mark_all: bool = False,
+    change: int | Literal["all"] | None = None,
+    request: int | None = None,
     note: str | None = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Mark one human change (by id) or every open change as processed.
+    """Mark one human change or request (by id), or everything open ("all"), as processed.
 
-    `note` is a short comment nvim flashes to the human instead.
+    `note` is a short comment shown to the human — on its own, a whole answer.
     """
     args: dict[str, Any] = {}
-    if change is not None:
-        args["id"] = int(change)
-    if mark_all:
+    if change == "all":
         args["all"] = True
+    elif change is not None:
+        args["id"] = int(change)
+    if request is not None:
+        args["request"] = int(request)
     if note is not None:
         args["note"] = note
     return raise_on_reject(submit(d, "handled", args, timeout=timeout))
@@ -382,7 +384,7 @@ def notification_count(d: Path) -> int:
 def wait(d: Path, after: int, timeout: float | None = None) -> dict[str, Any]:
     """Block until a notification with n > after appears and return it.
 
-    Every human event counts: an edit, a request, an answered review prompt,
+    Every human event counts: an edit, a request,
     the session stopping. Without `timeout` this waits indefinitely.
     """
     deadline = time.monotonic() + timeout if timeout else None

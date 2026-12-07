@@ -476,6 +476,19 @@ t_note() {
   assert_eq "nothing unhandled left" "0" "$(atm changes | grep -c . || true)"
   assert_contains "handled did not touch the buffer" "(edited by the human)" "$(buffer)"
 
+  # a request answered with only a note: closed, buffer untouched, note kept
+  remote atm-t14 ':AgentType what does line 3 say?<CR>'
+  wait_for "the question is a request" 100 bash -c 'bin/atm requests | grep -q "line 3"'
+  local before
+  before="$(buffer)"
+  atm handled --request "$(atm requests | head -1 | jf id)" --note "it greets the reader"     >"$ART/t14d.out" 2>&1
+  assert_eq "a request answered with only a note" "0" "$?"
+  assert_eq "no open requests left" "0" "$(atm requests | grep -c . || true)"
+  assert_eq "a note-only answer leaves the buffer as it was" "$before" "$(buffer)"
+  assert_contains "the answer stays readable in :messages" "agent: it greets the reader"     "$(docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp/atm-home atm-t14 \
+      nvim --server "$SOCK" --remote-expr 'execute("messages")')"
+  atm handled --request 999 --note "x" >"$ART/t14e.out" 2>&1
+  assert_contains "an unknown request is refused" "no_such_request" "$(cat "$ART/t14e.out")"
   stop_nvim atm-t14
 }
 

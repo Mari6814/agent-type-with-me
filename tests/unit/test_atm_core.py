@@ -138,7 +138,6 @@ class EnvIsolatedTestCase(unittest.TestCase):
                 "revision": 0,
                 "nonce": "a" * 16,
                 "last_seq": 0,
-                "mode": "auto",
                 "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
             },
         )
@@ -366,7 +365,7 @@ class TestWrites(EnvIsolatedTestCase):
         reqs = self._record(
             lambda: [
                 core.handled(self.session_dir, change=5),
-                core.handled(self.session_dir, mark_all=True, note="seen"),
+                core.handled(self.session_dir, change="all", note="seen"),
             ]
         )
         self.assertEqual(reqs[0]["op"], "handled")
@@ -819,8 +818,10 @@ class TestMcp(unittest.TestCase):
         # the server teaches the agent to listen and judge, not just to write
         self.assertIn("Listen first, act second", instructions)
         self.assertIn("atm_wait", instructions)
-        # ...and to start listening at once, without asking first
-        self.assertIn("call atm_wait right away", instructions)
+        # ...to start listening at once, in the background, without asking
+        self.assertIn("start a background wait at once", instructions)
+        self.assertIn("run_in_background", instructions)
+        self.assertNotIn("{atm}", instructions)
         self.assertIn("atm_changes", instructions)
         self.assertIn("atm_handled", instructions)
         self.assertIn("atm_push", instructions)
@@ -831,6 +832,17 @@ class TestMcp(unittest.TestCase):
         self.assertNotIn("atm_scratch", {t["name"] for t in tools})
         self.assertEqual(by_id[3]["result"], {})
         self.assertEqual(by_id[4]["error"]["code"], -32601)
+
+    def test_status_and_wait_results_say_what_comes_next(self) -> None:
+        status = mcp.next_step("atm_status", 0, "{}", "/x/atm")
+        self.assertIn("/x/atm wait", status or "")
+        self.assertIn("do not ask first", status or "")
+        self.assertIsNone(mcp.next_step("atm_status", 3, "no session"))
+        edit = mcp.next_step("atm_wait", 0, json.dumps({"kind": "human_edit"}))
+        self.assertIn("background wait", edit or "")
+        stop = mcp.next_step("atm_wait", 0, json.dumps({"kind": "session_stop"}))
+        self.assertIn("stop waiting", stop or "")
+        self.assertIsNone(mcp.next_step("atm_push", 0, "{}"))
 
     def test_build_argv_mirrors_the_cli(self) -> None:
         argv = mcp.build_argv(
@@ -880,7 +892,6 @@ class TestMcp(unittest.TestCase):
                     "revision": 0,
                     "nonce": "a" * 16,
                     "last_seq": 0,
-                    "mode": "auto",
                     "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
                 },
             )

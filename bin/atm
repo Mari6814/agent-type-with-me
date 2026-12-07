@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """atm — the agent-side CLI for agent-type-with-me.
 
-The human runs nvim and enables collaboration with :AgentTypeStart; from
+The human runs nvim and enables collaboration with :AgentType; from
 then on every normal buffer of that nvim is shared live. This CLI is what
 the agent in the other window uses to read those buffers and type into them.
 
@@ -83,7 +83,6 @@ def handle_status(args: argparse.Namespace) -> int:
         print(json.dumps(state, indent=2))
         return 0
     caret = state.get("caret")
-    print(f"mode:          {state.get('mode')}")
     print(f"revision:      {state.get('revision')}")
     where = f"buffer {caret['buf']}, line {caret['lnum']}" if caret else "(nothing typed yet)"
     print(f"agent typing:  {where}")
@@ -180,11 +179,11 @@ def handle_changes(args: argparse.Namespace) -> int:
 
 
 def handle_handled(args: argparse.Namespace) -> int:
-    """Mark one change (or all) as handled; print the response."""
+    """Mark a change, a request or everything as handled; print the response."""
     resp = core.handled(
         core.find_dir(args.dir),
-        change=args.id,
-        mark_all=args.all,
+        change="all" if args.all else args.id,
+        request=args.request,
         note=args.note,
         timeout=args.timeout,
     )
@@ -226,7 +225,7 @@ def handle_notifications(args: argparse.Namespace) -> int:
 
 def handle_mcp(_args: argparse.Namespace) -> int:
     """Serve the same commands over MCP on stdio."""
-    return mcp.serve(main)
+    return mcp.serve(main, str(Path(__file__).resolve()))
 
 
 def handle_state_dir(args: argparse.Namespace) -> int:
@@ -243,7 +242,7 @@ def handle_sessions(_args: argparse.Namespace) -> int:
         return 0
     for d, s in found:
         buffers = len(core.buffers_of(s))
-        print(f"{d}  buffers={buffers}  mode={s.get('mode')}")
+        print(f"{d}  buffers={buffers}")
     return 0
 
 
@@ -320,10 +319,13 @@ def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None
     _session_dir_option(p)
     p.set_defaults(func=handle_type)
 
-    p = sub.add_parser("handled", help="mark one change (or all) as handled")
+    p = sub.add_parser("handled", help="mark a change, a request or everything as handled")
     which = p.add_mutually_exclusive_group(required=True)
     which.add_argument("--id", type=int, default=None, help="the change to mark (see atm changes)")
-    which.add_argument("--all", action="store_true", help="mark every open change handled")
+    which.add_argument(
+        "--request", type=int, default=None, help="the request to close (see atm requests)"
+    )
+    which.add_argument("--all", action="store_true", help="mark every open change and request")
     p.add_argument("--note", default=None, help=note_help)
     _timeout_option(p, 15.0, "seconds to wait for nvim")
     _session_dir_option(p)

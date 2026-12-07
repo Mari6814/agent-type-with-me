@@ -33,23 +33,35 @@ INSTRUCTIONS = """agent-type-with-me: the human is editing live nvim buffers rig
 tools read them and type into them. Files on disk are never written.
 
 1. atm_status shows the live session. When it fails, no nvim session is
-   running: tell the human to start one with :AgentTypeStart.
-2. Listen first, act second: the human talks to you by editing the buffer,
-   not by messaging you, and you only see their edits while you listen.
-   As soon as atm_status shows a live session, call atm_wait right away —
-   do not stop to report the status or ask whether to start listening.
-   atm_wait blocks until the human edits, asks or stops; after you handled
-   what it returned, call atm_wait again. Keep listening until the session
-   stops, and never edit unasked.
+   running: tell the human to start one with :AgentType.
+2. Listen first, act second — and listen in the background. The human talks
+   to you by editing the buffer, not in your chat, and you only notice their
+   edits while a wait is running. So as soon as atm_status shows a live
+   session, start a background wait at once — do not report the status or
+   ask whether to listen first:
+     - preferred: run `{atm} wait` as a background shell command (in Claude
+       Code: Bash with run_in_background). You stay free to talk to the
+       user, and you are notified when it exits with the event.
+     - otherwise: call atm_wait, in the background if your harness can.
+   When a wait returns, handle that event, then start the next background
+   wait right away. Keep exactly one wait running until the session stops
+   (a session_stop event). Do not poll with short timeouts, and never edit
+   unasked.
 3. Every human change is an unhandled change: atm_changes lists them with
-   their text (atm_cat has the whole live buffer). Comments have no fixed
-   style: read what they wrote and judge whether it is directed at you —
-   an instruction, a question, a note about the text.
+   their text (atm_cat has the whole live buffer). A wait returns while the
+   human may still be typing: when the text looks unfinished, wait again
+   before acting. Comments have no fixed style: read what they wrote and
+   judge whether it is directed at you — an instruction, a question, a note
+   about the text.
 4. Act only when it is clear what to do, and do exactly that: atm_push
    replaces quoted text (it must appear exactly once; the old text goes at
    once and the new text is typed live — answers included, you reply in the
    buffer), atm_type continues a write. Keep each write paragraph-sized.
-   A short note (at most 80 chars) is flashed to the human while you write.
+   A short note (at most 80 chars) is shown to the human with every write.
+   Answer the way that fits: type the answer or edit into the buffer with a
+   note saying what you did — or, for a short reply that needs no change to
+   the text, answer with only the note: atm_handled with the change id (or
+   request) and the note.
 5. Mark what you processed: atm_handled with the change id (or all) once you
    acted on a change or decided it needs no action. A push that replaces
    the changed text handles it automatically.
@@ -58,6 +70,31 @@ tools read them and type into them. Files on disk are never written.
    inside the text you were writing (re-read and write again).
 
 Never save or write files: saving stays the human's job."""
+
+
+def instructions(binary: str = "atm") -> str:
+    """Return the handshake instructions, naming the CLI for a background wait."""
+    return INSTRUCTIONS.replace("{atm}", binary)
+
+
+def next_step(name: str, code: int, text: str, binary: str = "atm") -> str | None:
+    """Return a one-line reminder of what to do next after status and wait results."""
+    background = (
+        f"start a background wait now (`{binary} wait` as a background shell command, "
+        "or atm_wait in the background)"
+    )
+    if name == "atm_status" and code == 0:
+        return f"next: {background} — do not ask first."
+    if name == "atm_wait" and code == 0:
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            event = {}
+        if isinstance(event, dict) and event.get("kind") == "session_stop":
+            return "next: the session stopped — stop waiting."
+        return f"next: read it (atm_changes, atm_requests), act if it is clear, then {background}."
+    return None
+
 
 _DIR = {"type": "string", "description": "session dir (default: the project's own session)"}
 _BUFFER = {"type": "string", "description": "which buffer: its number, file name or path"}
@@ -69,8 +106,8 @@ _NOTE = {
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "atm_status",
-        "description": "Live session state: mode, buffers, unhandled changes, agent position. "
-        "When the session is live, handle open changes and then call atm_wait at once.",
+        "description": "Live session state: buffers, unhandled changes, agent position. "
+        "When the session is live, start a background wait at once (see atm_wait).",
         "inputSchema": {"type": "object", "properties": {"dir": _DIR}},
     },
     {
@@ -86,7 +123,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_requests",
-        "description": "What the human marked and asked with :AgentTypeAsk. "
+        "description": "What the human marked and sent with :'<,'>AgentType. "
         "Open requests first unless all is true.",
         "inputSchema": {
             "type": "object",
@@ -105,12 +142,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_handled",
-        "description": "Mark one change handled (pass id) or every open change (pass all). "
-        "Use it once you acted on a change or decided it needs no action.",
+        "description": "Mark one change handled (pass id), close one request (pass "
+        "request) or everything open (pass all). Use it once you acted or decided "
+        "no action is needed. With a note it is an answer of its own: the note is "
+        "shown to the human and the buffer stays untouched.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "id": {"type": "integer"},
+                "request": {"type": "integer"},
                 "all": {"type": "boolean"},
                 "note": _NOTE,
                 "dir": _DIR,
@@ -153,10 +193,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_wait",
-        "description": "Block until the human edits, asks, answers a review prompt or stops "
+        "description": "Block until the human edits, asks or stops "
         "the session; returns that event. Waits indefinitely without timeout. "
-        "Call it whenever you are idle in a live session — without asking first — "
-        "and again after handling each event: edits are only seen while you listen.",
+        "Keep one wait running in the background for the whole session, without "
+        "asking first: edits are only seen while you listen. Running the CLI's "
+        "`atm wait` as a background shell command does the same and keeps you free.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -247,7 +288,10 @@ def _err(message: str) -> dict[str, Any]:
 
 
 def handle(
-    method: str, params: dict[str, Any], cli_main: Callable[[list[str] | None], int]
+    method: str,
+    params: dict[str, Any],
+    cli_main: Callable[[list[str] | None], int],
+    binary: str = "atm",
 ) -> dict[str, Any]:
     """Dispatch one JSON-RPC method to its result (KeyError when unknown)."""
     if method == "initialize":
@@ -255,7 +299,7 @@ def handle(
             "protocolVersion": params.get("protocolVersion", "2024-11-05"),
             "capabilities": {"tools": {}},
             "serverInfo": SERVER,
-            "instructions": INSTRUCTIONS,
+            "instructions": instructions(binary),
         }
     if method == "ping":
         return {}
@@ -270,14 +314,21 @@ def handle(
             return _err(f"bad tool call: {exc}")
         code, text = run_cli(cli_main, argv)
         result: dict[str, Any] = {"content": [{"type": "text", "text": text}]}
+        hint = next_step(name, code, text, binary)
+        if hint:
+            result["content"].append({"type": "text", "text": hint})
         if code != 0:
             result["isError"] = True
         return result
     raise KeyError(f"method not found: {method}")
 
 
-def serve(cli_main: Callable[[list[str] | None], int]) -> int:
-    """Read newline-delimited JSON-RPC from stdin until EOF; 0 on success."""
+def serve(cli_main: Callable[[list[str] | None], int], binary: str = "atm") -> int:
+    """Read newline-delimited JSON-RPC from stdin until EOF; 0 on success.
+
+    `binary` is the path of the `atm` this server runs as: the instructions
+    name it for running a wait as a background shell command.
+    """
     logging.getLogger().setLevel(logging.WARNING)
     for raw in sys.stdin:
         line = raw.strip()
@@ -297,7 +348,7 @@ def serve(cli_main: Callable[[list[str] | None], int]) -> int:
         if not isinstance(params, dict):
             params = {}
         try:
-            result = handle(method, params, cli_main)
+            result = handle(method, params, cli_main, binary)
             reply: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id, "result": result}
         except KeyError as exc:
             reply = {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": str(exc)}}
