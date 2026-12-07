@@ -826,7 +826,43 @@ EOF
   stop_nvim atm-t20f
 }
 
-SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_requests_close t_review t_wait t_undo t_stop t_note t_limits t_debug t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd)
+t_view_kept() {
+  say "the agent typing above the human's cursor never moves the human's line on screen"
+  start_nvim atm-t21 demo/README.md -c 'AgentTypeStart auto' || return 1
+  local rexpr=(docker exec -u "$(id -u):$(id -g)" -e HOME=/tmp/atm-home atm-t21
+    nvim --server "$SOCK" --remote-expr)
+  # a long buffer; the agent's text and the human's line are both on screen,
+  # the agent's above (edits above the window's top line never moved it)
+  remote atm-t21 ':call append("$", map(range(1, 60), "\"pad \" . v:val"))<CR>'
+  remote atm-t21 ':call winrestview({"topline": 1, "lnum": 20, "col": 2})<CR>'
+  sleep 0.3
+  local before_row before_text
+  before_row="$("${rexpr[@]}" 'winline()')"
+  before_text="$("${rexpr[@]}" 'getline(".")')"
+  assert_eq "human cursor on its line" "pad 7" "$before_text"
+
+  # five lines typed above the human's line
+  atm push --expect "Hello from the human." \
+    --text $'Hello from the agent.\nline a\nline b\nline c\nline d\nline e' >"$ART/t21a.json" 2>&1
+  assert_eq "push above the human succeeded" "0" "$?"
+  assert_eq "human still on the same text" "pad 7" "$("${rexpr[@]}" 'getline(".")')"
+  assert_eq "human line stayed on its screen row while lines were added" "$before_row" \
+    "$("${rexpr[@]}" 'winline()')"
+
+  # and lines removed above the human's line
+  atm push --expect $'line a\nline b\nline c\n' --text "" >"$ART/t21b.json" 2>&1
+  assert_eq "delete above the human succeeded" "0" "$?"
+  assert_eq "human still on the same text after the delete" "pad 7" "$("${rexpr[@]}" 'getline(".")')"
+  assert_eq "human line stayed on its screen row while lines were removed" "$before_row" \
+    "$("${rexpr[@]}" 'winline()')"
+  stop_nvim atm-t21
+}
+
+SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_requests_close t_review t_wait t_undo t_stop t_note t_limits t_debug t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd t_view_kept)
+# run_tests.sh t_push t_view_kept — only those scenarios
+if [ "$#" -gt 0 ]; then
+  SCENARIOS=("$@")
+fi
 for t in "${SCENARIOS[@]}"; do
   say ""
   say "=== $t ==="

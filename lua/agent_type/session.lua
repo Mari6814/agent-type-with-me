@@ -782,6 +782,41 @@ local function resolve_buffer(arg)
   return nil, "buffer_required", "several buffers are shared: pass --buffer <nr> (see atm buffers)"
 end
 
+-- Apply an agent edit to `buf` without moving the human's view. nvim keeps
+-- each window's cursor on its text, so lines the agent adds or removes
+-- above it would push that text down or up the screen with every typed
+-- piece. Scroll every window on `buf` by the same number of lines, so the
+-- human's line stays on its screen row while the agent types elsewhere.
+local function set_text_keeping_views(buf, sr, sc, er, ec, lines)
+  local views = {}
+  for _, win in ipairs(api.nvim_list_wins()) do
+    if api.nvim_win_get_buf(win) == buf then
+      views[#views + 1] = {
+        win = win,
+        view = api.nvim_win_call(win, vim.fn.winsaveview),
+      }
+    end
+  end
+  local ok, err = pcall(api.nvim_buf_set_text, buf, sr, sc, er, ec, lines)
+  if not ok then
+    return false, err
+  end
+  local count = api.nvim_buf_line_count(buf)
+  for _, v in ipairs(views) do
+    if api.nvim_win_is_valid(v.win) then
+      local lnum = api.nvim_win_get_cursor(v.win)[1]
+      local shift = lnum - v.view.lnum
+      if shift ~= 0 then
+        local top = math.max(1, math.min(count, v.view.topline + shift))
+        api.nvim_win_call(v.win, function()
+          vim.fn.winrestview({ topline = top, topfill = v.view.topfill })
+        end)
+      end
+    end
+  end
+  return true
+end
+
 local function stop_timer(d)
   if d.timer then
     d.timer:stop()
@@ -806,7 +841,7 @@ local function insert_piece(d, piece)
     end)
   end
   S.applying = d.buf
-  local ok, err = pcall(api.nvim_buf_set_text, d.buf, p[1], p[2], p[1], p[2], lines)
+  local ok, err = set_text_keeping_views(d.buf, p[1], p[2], p[1], p[2], lines)
   S.applying = nil
   if not ok then
     return tostring(err)
@@ -838,8 +873,7 @@ local function undo_write(d)
   end
   local keep = util.human_insertions(d.typed, ops.range_text(lines_of(d.buf), lp, rp))
   S.applying = d.buf
-  local ok = pcall(
-    api.nvim_buf_set_text,
+  local ok = set_text_keeping_views(
     d.buf,
     lp[1],
     lp[2],
@@ -1091,7 +1125,7 @@ local function begin_push(seq, echo, args)
   end
   local sp, ep = ops.offset_to_pos(lines, from), ops.offset_to_pos(lines, to)
   S.applying = buf
-  local ok, werr = pcall(api.nvim_buf_set_text, buf, sp[1], sp[2], ep[1], ep[2], { "" })
+  local ok, werr = set_text_keeping_views(buf, sp[1], sp[2], ep[1], ep[2], { "" })
   S.applying = nil
   if not ok then
     return nil, "internal_error", tostring(werr)
