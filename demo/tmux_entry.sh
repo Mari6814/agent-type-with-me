@@ -8,4 +8,4 @@ mkdir -p "$S/nvim" "$HOME"
 cp /workspace/sandbox/init.lua "$S/nvim/init.lua"
 export XDG_CONFIG_HOME="$S"
 cd /workspace
-exec nvim "${1:-demo/README.md}"
+exec nvim --listen /tmp/rec.sock "${1:-demo/README.md}"

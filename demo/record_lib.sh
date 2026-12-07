@@ -14,12 +14,27 @@ rec_die() {
 
 keys() { docker exec "$CONTAINER" tmux send-keys -t 0 "$@"; }
 
-type_chunks() { # paced literal typing so the gif shows keystrokes landing
-  local chunk
-  for chunk in "$@"; do
-    docker exec "$CONTAINER" tmux send-keys -t 0 -l "$chunk"
-    sleep 0.14
+type_slow() { # human-speed literal typing, one character at a time
+  local text="$*" i
+  for ((i = 0; i < ${#text}; i++)); do
+    docker exec "$CONTAINER" tmux send-keys -t 0 -l "${text:i:1}"
+    sleep 0.06
   done
+}
+
+caption() { # what the gif's caption bar says from now on ("you: …" / "agent: …")
+  printf '%s' "$*" >"$REPO/tmp/rec-caption"
+}
+
+wait_change() { # $1 = text the human finished typing (an unhandled change holds it)
+  local i
+  for i in $(seq 1 300); do
+    if bin/atm changes 2>/dev/null | grep -qF -- "$1"; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  rec_die "the change '$1' never showed up"
 }
 
 buffer_line_of() { bin/atm cat RECORDING.md | grep -nF -- "$1" | head -1 | cut -d: -f1; }
@@ -58,24 +73,10 @@ rec_start() { # $1=file to open, $2=tmux cols, $3=tmux rows
     -w /workspace -u "$(id -u):$(id -g)" \
     -e HOME=/tmp/atm-home -e ATM_REPO=/workspace -e ATM_HOST_REPO="$REPO" -e ATM_DIR=/state -e TERM=xterm-256color \
     "$IMAGE" sh -c "tmux -f /dev/null new-session -d -x $2 -y $3 'sh /workspace/demo/tmux_entry.sh /workspace/$1'; exec tail -f /dev/null" >/dev/null
-  # frame capture runs INSIDE the container: pane text plus the human's
-  # cursor position taken from the live protocol state, every FRAME_MS
-  docker exec -d "$CONTAINER" sh -c 'i=0
-while [ ! -f /workspace/tmp/rec-stop ]; do
-  f="/workspace/tmp/rec-frames/f$(printf %04d $i).txt"
-  tmux capture-pane -p -t 0 > "$f" 2>/dev/null
-  cur=$(tmux display-message -p -t 0 "#{cursor_y} #{cursor_x}" 2>/dev/null)
-  cl=$(printf "%s" "$cur" | cut -d" " -f1 | tr -dc "0-9")
-  cc=$(printf "%s" "$cur" | cut -d" " -f2 | tr -dc "0-9")
-  cl=${cl:-0}
-  cc=${cc:-0}
-  gutter=$(awk "{ match(\$0, /^ *[0-9]+ /); print RLENGTH }" "$f" 2>/dev/null)
-  gutter=${gutter:-0}
-  [ "$cc" -gt "$gutter" ] && cc=$((cc - gutter)) || cc=0
-  printf "@@CURSOR %s %s\n" "$((cl + 1))" "$cc" >> "$f"
-  i=$((i + 1))
-  sleep '"${FRAME_MS:-0.35}"'
-done'
+  # frame capture runs INSIDE the container: pane text, both cursors as
+  # nvim reports them, the caption, and a timestamp (demo/rec_capture.sh)
+  rm -f "$REPO/tmp/rec-caption"
+  docker exec -d "$CONTAINER" sh /workspace/demo/rec_capture.sh
   local i
   for i in $(seq 1 100); do
     if docker exec "$CONTAINER" tmux capture-pane -p -t 0 2>/dev/null | grep -q "Project notes"; then
@@ -87,15 +88,16 @@ done'
 }
 
 rec_session() {
-  # a pleasant typing animation for the recording: 25 ms per character, and
-  # a generous cap so a whole paragraph is seen being typed
-  keys ':lua vim.g.agent_type_typing_ms = 25; vim.g.agent_type_typing_cap_ms = 6000'
+  # slow enough to follow every character the agent types
+  keys ':lua vim.g.agent_type_typing_ms = 70; vim.g.agent_type_typing_cap_ms = 20000'
   keys Enter
-  keys ':AgentTypeStart auto'
+  keys ':AgentType'
   keys Enter
   local i
   for i in $(seq 1 100); do
     if bin/atm status >/dev/null 2>&1; then
+      sleep 0.3
+      keys Escape # dismiss the start message's "Press ENTER" prompt
       return 0
     fi
     sleep 0.1

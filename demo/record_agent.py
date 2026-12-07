@@ -4,10 +4,10 @@
 Both scenarios use only what a real agent has: python/atm_core, the code
 behind bin/atm.
 
-- ask: serve mark-and-ask requests in order. An edit request is answered
-  with one push scoped to the request (its marked text is the `expect`, the
-  replacement is typed live); a question is answered by typing the answer
-  into the buffer, right below the marked paragraph.
+- comment: the human types a comment on the intro; the agent replaces the
+  comment and the paragraph with the rewrite, typed live, with a note. The
+  human asks a question further down meanwhile; the agent answers with only
+  a note in the status line, leaving the text alone.
 - interrupt: start a rewrite and touch --started so the human can type INTO
   the text being written. That call fails with interrupted_by_human and the
   write is undone; re-read, then finish the rewrite on the text that is
@@ -28,14 +28,18 @@ sys.path.insert(0, str(REPO / "python"))
 
 import atm_core as core  # noqa: E402
 
-INTRO = "The API returns structured JSON errors;\nso clients can parse them directly.\n"
-FLAGS = "Errors are JSON only; --plain-errors is gone\nand the runbook moved into the repo.\n"
 ONE_SENTENCE = "The API returns structured JSON errors that clients parse directly.\n"
 
-ASK_ANSWER = (
-    "answer: nowhere else — this buffer was the last mention of the flag,\n"
-    "and the runbook note moved into the repo, so it is fully gone.\n"
+# what the human types in the comment scenario (demo/record.sh types the same)
+COMMENT = "make this one sentence, errors are JSON now"
+QUESTION = "is --plain-errors used anywhere else?"
+INTRO = (
+    "The service exposes a JSON API.\n"
+    "Errors come back as plain text, so clients just guess\n"
+    "what went wrong and move on."
 )
+REWRITE = "The service exposes a JSON API with structured JSON errors."
+ANSWER_NOTE = "no, this is its only mention: safe to drop"
 
 
 class Agent:
@@ -73,28 +77,39 @@ class Agent:
         return resp
 
 
-def scenario_ask(d: Path, transcript: list[dict[str, Any]], started: Path | None) -> dict[str, Any]:
-    """Serve two edit requests, then answer a question in the text itself."""
-    agent = Agent(d, transcript, started)
+def wait_change(d: Path, text: str, timeout: float = 90.0) -> dict[str, Any]:
+    """Block until an unhandled change holds `text` (the human finished typing it)."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for ch in core.changes(d):
+            if text in ch.get("text", ""):
+                return ch
+        time.sleep(0.1)
+    raise SystemExit(f"no change with {text!r} within {timeout}s")
 
-    req = agent.wait_request()
-    agent.rewrite(req, req["region"]["text"], INTRO)
 
-    req = agent.wait_request()
-    agent.rewrite(req, req["region"]["text"], FLAGS)
-
-    req = agent.wait_request()
-    transcript.append({"request": req["id"], "question": req["prompt"]})
-    # the answer is typed right below the marked paragraph: replies live in
-    # the buffer, like any other edit
-    core.push(
+def scenario_comment(
+    d: Path, transcript: list[dict[str, Any]], started: Path | None
+) -> dict[str, Any]:
+    """Answer a typed comment with an edit, and a typed question with a note."""
+    wait_change(d, COMMENT)
+    time.sleep(0.8)  # a real agent reads before it writes
+    if started is not None:
+        started.touch()
+    resp = core.push(
         d,
-        FLAGS,
-        FLAGS + "\n" + ASK_ANSWER,
-        extra={"note": "answering in the text"},
-        timeout=30,
+        COMMENT + "\n" + INTRO,
+        REWRITE,
+        extra={"note": "rewrote the intro as one sentence"},
+        timeout=60,
     )
-    return {"ok": True, "requests": 3, "interrupted": 0}
+    transcript.append({"comment": COMMENT, "revision": resp["revision"]})
+
+    question = wait_change(d, QUESTION)
+    time.sleep(1.2)
+    core.handled(d, change=question["id"], note=ANSWER_NOTE)
+    transcript.append({"question": QUESTION, "answer": ANSWER_NOTE})
+    return {"ok": True, "comments": 2, "interrupted": 0}
 
 
 def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path) -> dict[str, Any]:
@@ -105,7 +120,7 @@ def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path)
 
     started.touch()
     try:
-        core.push(d, original, ONE_SENTENCE * 3, extra={"request": req["id"]}, timeout=30)
+        core.push(d, original, ONE_SENTENCE, extra={"request": req["id"]}, timeout=30)
     except core.AtmError as exc:
         if "interrupted_by_human" not in str(exc):
             raise
@@ -113,22 +128,35 @@ def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path)
     else:
         raise SystemExit("the human did not type into the agent's text")
 
-    # the write was undone, so the quoted text is back in the buffer: the
-    # recovery is to re-read and write the same thing again (the human's
-    # line stays below, the agent keeps working)
-    time.sleep(1.0)
+    # the write was undone and the human's words stayed: the recovery is to
+    # re-read the paragraph as it is now and write again
+    time.sleep(3.0)  # let the human finish typing
     transcript.append(
         {"request": req["id"], "prompt": req["prompt"], "reread": core.load_state(d)["revision"]}
     )
     agent.started = None
-    resp = agent.rewrite(req, original, ONE_SENTENCE * 3)
+    for _attempt in range(10):
+        # re-read: the paragraph now holds the human's words as well
+        state = core.load_state(d)
+        text = core.read_buffer(d, core.buffers_of(state)[0]["nr"])
+        start = text.index("## Intro\n\n") + len("## Intro\n\n")
+        current = text[start : text.index("\n## Flags", start)]
+        try:
+            resp = agent.rewrite(req, current, ONE_SENTENCE)
+            break
+        except core.AtmError as exc:
+            if "stale_" not in str(exc):
+                raise
+            time.sleep(0.5)  # the human is still typing: read again, retry
+    else:
+        raise SystemExit("could not finish the rewrite")
     return {"ok": True, "requests": 1, "interrupted": 1, "revision": resp["revision"]}
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the scripted showcase agent."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--scenario", choices=["ask", "interrupt"], required=True)
+    parser.add_argument("--scenario", choices=["comment", "interrupt"], required=True)
     parser.add_argument("--dir", type=Path, default=None, help="session dir override")
     parser.add_argument(
         "--started",
@@ -141,8 +169,8 @@ def main(argv: list[str] | None = None) -> int:
 
     d = core.find_dir(args.dir)
     transcript: list[dict[str, Any]] = []
-    if args.scenario == "ask":
-        summary = scenario_ask(d, transcript, args.started)
+    if args.scenario == "comment":
+        summary = scenario_comment(d, transcript, args.started)
     else:
         if args.started is None:
             raise SystemExit("--scenario interrupt requires --started")
