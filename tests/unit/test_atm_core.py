@@ -819,6 +819,8 @@ class TestMcp(unittest.TestCase):
         # the server teaches the agent to listen and judge, not just to write
         self.assertIn("Listen first, act second", instructions)
         self.assertIn("atm_wait", instructions)
+        # ...and to start listening at once, without asking first
+        self.assertIn("call atm_wait right away", instructions)
         self.assertIn("atm_changes", instructions)
         self.assertIn("atm_handled", instructions)
         self.assertIn("atm_push", instructions)

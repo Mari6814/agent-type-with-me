@@ -34,8 +34,13 @@ tools read them and type into them. Files on disk are never written.
 
 1. atm_status shows the live session. When it fails, no nvim session is
    running: tell the human to start one with :AgentTypeStart.
-2. Listen first, act second: atm_wait blocks until the human edits, asks or
-   stops — call it whenever you are idle, and never edit unasked.
+2. Listen first, act second: the human talks to you by editing the buffer,
+   not by messaging you, and you only see their edits while you listen.
+   As soon as atm_status shows a live session, call atm_wait right away —
+   do not stop to report the status or ask whether to start listening.
+   atm_wait blocks until the human edits, asks or stops; after you handled
+   what it returned, call atm_wait again. Keep listening until the session
+   stops, and never edit unasked.
 3. Every human change is an unhandled change: atm_changes lists them with
    their text (atm_cat has the whole live buffer). Comments have no fixed
    style: read what they wrote and judge whether it is directed at you —
@@ -64,7 +69,8 @@ _NOTE = {
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "atm_status",
-        "description": "Live session state: mode, buffers, unhandled changes, agent position.",
+        "description": "Live session state: mode, buffers, unhandled changes, agent position. "
+        "When the session is live, handle open changes and then call atm_wait at once.",
         "inputSchema": {"type": "object", "properties": {"dir": _DIR}},
     },
     {
@@ -148,7 +154,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "atm_wait",
         "description": "Block until the human edits, asks, answers a review prompt or stops "
-        "the session; returns that event. Waits indefinitely without timeout.",
+        "the session; returns that event. Waits indefinitely without timeout. "
+        "Call it whenever you are idle in a live session — without asking first — "
+        "and again after handling each event: edits are only seen while you listen.",
         "inputSchema": {
             "type": "object",
             "properties": {
