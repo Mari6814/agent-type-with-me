@@ -7,9 +7,10 @@ a tool does is exactly `atm <command> ...`.
     atm_status, atm_buffers, atm_cat, atm_changes, atm_push, atm_type,
     atm_note, atm_wait
 
-Register it with your harness yourself if you want MCP (the session briefing
-in AGENT.md names the tool path), or run `atm install-mcp` once to write the
-configs for opencode and claude into the project root.
+:AgentType registers it for the project (or run `atm install-mcp`). The
+handshake instructions, the tool descriptions and the `next:` line on status
+and wait results are everything an agent learns about this tool: it never
+reads this repository.
 
 Failed or rejected writes come back as tool errors (isError) carrying the
 same message the CLI prints.
@@ -71,6 +72,11 @@ tools read them and type into them.
 def instructions(binary: str = "atm") -> str:
     """Return the handshake instructions, naming the CLI for a background wait."""
     return INSTRUCTIONS.replace("{atm}", binary)
+
+
+def tools(binary: str = "atm") -> list[dict[str, Any]]:
+    """Return the tool list, naming the CLI path where a description needs it."""
+    return json.loads(json.dumps(TOOLS).replace("{atm}", binary))
 
 
 def next_step(name: str, code: int, text: str, binary: str = "atm") -> str | None:
@@ -176,8 +182,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Block until the human edits, asks or stops "
         "the session; returns that event. Waits indefinitely without timeout. "
         "Keep one wait running in the background for the whole session, without "
-        "asking first: edits are only seen while you listen. Running the CLI's "
-        "`atm wait` as a background shell command does the same and keeps you free.",
+        "asking first: edits are only seen while you listen. Running `{atm} wait` "
+        "as a background shell command does the same and keeps you free.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -292,7 +298,7 @@ def handle(
     if method == "ping":
         return {}
     if method == "tools/list":
-        return {"tools": TOOLS}
+        return {"tools": tools(binary)}
     if method == "tools/call":
         name = str(params.get("name", ""))
         args = params.get("arguments") or {}

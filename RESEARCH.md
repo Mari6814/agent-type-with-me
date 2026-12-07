@@ -195,11 +195,10 @@ when none is running.
   shell profile puts `<lazy dir>/agent-type-with-me/bin` on `PATH` and
   nothing is copied or linked outside the clone. The plugin finds its own
   directory from its source path, which is also how it names the CLI in the
-  briefing.
+  MCP config it writes.
 - Docker mode: the repo is mounted at `/workspace`; the host session dir is
   bind-mounted at `/state` with `ATM_DIR=/state` inside the container, so
-  host CLI and containerized nvim share the protocol files. The briefing
-  names the host path of the CLI (`ATM_HOST_REPO`).
+  host CLI and containerized nvim share the protocol files.
 - Cross-platform details: `${TMPDIR:-/tmp}` for one-time configs, bash-3.2
   compatible launchers, `docker run` flags identical on Docker Desktop.
 
@@ -211,7 +210,7 @@ when none is running.
 | scenario           | proves                                                            |
 | ------------------ | ----------------------------------------------------------------- |
 | `t_iso`            | XDG stdpaths, plugin loaded from the repo root, CLI next to it, key parity lua↔python |
-| `t_start`          | auto by default, session state, snapshot equals the file, the briefing teaches listening |
+| `t_start`          | auto by default, session state, snapshot equals the file, no briefing file: the agent learns everything from the MCP |
 | `t_push`           | quoted text replaced, `type` continues where it ended, empty text deletes |
 | `t_stale`          | `stale_text`, `ambiguous_text`, `bad_arg_expect`; buffer untouched |
 | `t_interrupt`      | typing inside the agent's text fails the call and undoes the write; typing before it does not |
@@ -256,7 +255,6 @@ resp-<id>.json       nvim response  {ok, revision?, error?, detail?}
 notifications.jsonl  human feed: human_edit, human_ask, session_start, session_stop
 changes.json         [{id, buffer, first, last, text, prompt?, unread, version, at, read_at?}]
 events.log           audit log of every applied/rejected write and state change
-AGENT.md             the briefing for the agent
 ```
 
 - Ops: `push {expect, text, buf?, note?}`, `type {text, buf?, note?}`,

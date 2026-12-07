@@ -93,15 +93,8 @@ t_start() {
     fail_test "atm cat differs from the file on disk"
   fi
   assert_contains "session_start notification" '"kind": "session_start"' "$(atm notifications)"
-  assert_eq "agent briefing written" "yes" "$([ -f "$STATE/AGENT.md" ] && echo yes || echo no)"
-  assert_contains "briefing names the host CLI" "$REPO/bin/atm" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing names the session dir" "$STATE" "$(cat "$STATE/AGENT.md")"
-  assert_not_contains "briefing never talks about nonces" "nonce" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing teaches push" "push --expect" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing teaches listening" "wait" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing teaches note-only answers" "atm note" "$(cat "$STATE/AGENT.md")"
-  assert_not_contains "briefing has no fixed comment style" "agent:" "$(cat "$STATE/AGENT.md")"
-  assert_not_contains "briefing dropped the scratch panel" "scratch" "$(cat "$STATE/AGENT.md")"
+  assert_eq "no briefing file: the agent learns everything from the MCP" "no" \
+    "$([ -f "$STATE/AGENT.md" ] && echo yes || echo no)"
   assert_eq "changes ledger starts empty" "" "$(atm changes)"
   stop_nvim atm-t2
 }
@@ -419,7 +412,6 @@ t_stop() {
   assert_eq "cli sees the session stopped" "3" "$?"
   assert_contains "session_stop notification" '"kind": "session_stop"' "$(atm notifications)"
   assert_eq "buffer snapshots are removed on stop" "0" "$([ -d "$STATE/buffers" ] && echo 1 || echo 0)"
-  assert_eq "briefing removed on stop" "0" "$([ -f "$STATE/AGENT.md" ] && echo 1 || echo 0)"
   stop_nvim atm-t13
 
   # bang: stop WITHOUT undoing the write in progress

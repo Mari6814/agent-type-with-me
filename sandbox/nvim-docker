@@ -68,7 +68,6 @@ exec docker run --rm \
   -e HOME=/tmp/atm-home \
   -e ATM_REPO=/workspace \
   -e ATM_HOST_REPO="$REPO" \
-  -e ATM_HOST_STATE="$STATE_DIR" \
   -e ATM_DIR=/state \
   -e TERM="${TERM:-xterm-256color}" \
   "${TTY_ARGS[@]}" \

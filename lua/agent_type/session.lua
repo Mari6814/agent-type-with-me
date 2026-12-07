@@ -9,7 +9,6 @@
 --   notifications.jsonl  feed of human events (debounced edits, asks, session)
 --   changes.json         the human's changes, and whether the agent read them yet
 --   events.log           audit log of every applied/rejected write
---   AGENT.md             the briefing the human hands to the agent
 --
 -- Text is the address. The agent never sends a position:
 --   push    {expect, text, buf?, note?}  `expect` must be in the buffer exactly
@@ -1065,65 +1064,6 @@ local function read_config()
   S.typing_cap_ms = vim.g.agent_type_typing_cap_ms or S.typing_cap_ms
 end
 
--- How the agent calls the CLI: `atm` when it is on PATH (lazy clones put
--- bin/ there via the shell profile), else the copy inside this plugin.
--- docker mode: nvim sees the repo in the container, the agent runs on the host.
-local function tool_path()
-  local host = os.getenv("ATM_HOST_REPO")
-  if host and host ~= "" then
-    return host .. "/bin/atm"
-  end
-  if vim.fn.executable("atm") == 1 then
-    return "atm"
-  end
-  return util.plugin_root() .. "/bin/atm"
-end
-
-local function write_agent_brief()
-  local tool = tool_path()
-  local session_dir = os.getenv("ATM_HOST_STATE") or S.dir
-  local lines = {
-    "# agent-type-with-me — live session",
-    "",
-    "The human is editing in nvim RIGHT NOW. You can read every open buffer",
-    "and type into them with the tool below.",
-    "",
-    "- session:    " .. session_dir,
-    "- tool:       " .. tool,
-    "",
-    "How to work here: LISTEN in the background, judge, then act only when",
-    "the human's change is clearly meant for you.",
-    "",
-    "  " .. tool .. " wait                                # block until they edit or ask",
-    "  " .. tool .. " changes                             # what they changed since you looked",
-    "  " .. tool .. " cat [BUFFER]                        # live text, unsaved edits included",
-    "  " .. tool .. " buffers                             # the shared buffers",
-    "  " .. tool .. ' push --expect "<current text>" --text "<new text>" [--note "why"]',
-    "  " .. tool .. ' type "more words "                  # keep typing where a push ended',
-    "  " .. tool .. ' note "the answer"                   # answer with only a comment',
-    "",
-    "- Comments have no fixed style: the human just types. Read each change",
-    "  (atm changes, atm cat) and decide whether it asks something of you.",
-    "  When it is clear, do exactly that and nothing more; when it is not,",
-    "  keep listening instead of guessing. Answer in the text (with a --note)",
-    "  or, when nothing in the text needs to change, with only `atm note`.",
-    "- Lines you have not read yet carry a dot for the human; reading them",
-    "  with `atm changes` (or `atm cat`) clears the dots. Nothing is closed.",
-    "- push replaces text: `--expect` must appear exactly once in the buffer.",
-    "  The old text goes at once, the new text is typed live. With several",
-    "  buffers open, add --buffer <nr> (the number shown by `buffers`). A",
-    "  short --note (at most 80 chars) is shown to the human with the write.",
-    "- If a call fails, read its message: stale_text means the human edited",
-    "  that text first; run cat and quote what is there now. interrupted_by_human",
-    "  means they typed inside the text you were writing and it was undone.",
-    "- Keep each write paragraph-sized.",
-    "",
-    "If you run the tool from another directory, pass --dir " .. session_dir,
-  }
-  util.write_file(S.dir .. "/AGENT.md", table.concat(lines, "\n") .. "\n")
-  return tool, session_dir
-end
-
 local function define_highlights()
   api.nvim_set_hl(0, "AgentTypeCaret", { default = true, reverse = true })
   api.nvim_set_hl(
@@ -1407,18 +1347,10 @@ function M.start(opts)
   )
 
   write_state()
-  local tool, session_dir = write_agent_brief()
   local shared = #shared_buffers()
   log_event("session_start", string.format("buffers=%d", shared))
   log_notification("session_start", { buffers = shared })
-  vim.notify(
-    string.format(
-      "agent_type: live on %d buffer(s)\nagent briefing: %s/AGENT.md\nagent tool: %s",
-      shared,
-      session_dir,
-      tool
-    )
-  )
+  vim.notify(string.format("agent_type: live on %d buffer(s)", shared))
   wire_mcp()
   return true
 end
@@ -1470,8 +1402,7 @@ function M.stop(reason, opts)
   S.active = false
   S.interrupted = false
   S.last_note = nil
-  -- a stale briefing or buffer snapshot would mislead an agent
-  util.unlink(dir .. "/AGENT.md")
+  -- a stale buffer snapshot would mislead an agent
   util.rmdir(dir .. "/buffers")
   log_notification("session_stop", { reason = reason or "ok" })
   log_event("session_stop", reason or "ok")

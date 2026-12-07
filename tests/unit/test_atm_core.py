@@ -769,6 +769,8 @@ class TestMcp(unittest.TestCase):
         self.assertIn("atm_note", {t["name"] for t in tools})
         self.assertNotIn("atm_handled", {t["name"] for t in tools})
         self.assertNotIn("atm_requests", {t["name"] for t in tools})
+        # nothing an agent sees points into this repository or a placeholder
+        self.assertNotIn("{atm}", json.dumps(tools))
         self.assertNotIn("atm_scratch", {t["name"] for t in tools})
         self.assertEqual(by_id[3]["result"], {})
         self.assertEqual(by_id[4]["error"]["code"], -32601)
