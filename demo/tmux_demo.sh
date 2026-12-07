@@ -53,7 +53,7 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.1
 done
-docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentTypeStart review' Enter
+docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentType' Enter
 for _ in $(seq 1 100); do
   if bin/atm status >/dev/null 2>&1; then break; fi
   sleep 0.1
@@ -69,20 +69,12 @@ capture() { # $1 = label
   docker exec "$CONTAINER" tmux capture-pane -p -t 0 | sed -e 's/[[:space:]]*$//' | grep -v '^$'
 }
 
-capture "collaboration enabled (review mode), buffer untouched"
+capture "collaboration enabled, buffer untouched"
 
 echo ""
-echo "== agent: replace the last line with 'Watch me type live.' -> review prompt =="
-bin/atm push --expect "Hello from the human." --text "Watch me type live." --timeout 30 >tmp/demo-submit.out 2>&1 &
-SUBMIT=$!
-sleep 0.8
-capture "the human is asked to confirm the agent's write"
-
-echo ""
-echo "== the human presses y: the old text goes, the new text is typed =="
-docker exec "$CONTAINER" tmux send-keys -t 0 'y'
-wait "$SUBMIT" || {
-  echo "review write failed:"
+echo "== agent: replace the last line with 'Watch me type live.' =="
+bin/atm push --expect "Hello from the human." --text "Watch me type live." --timeout 30 >tmp/demo-submit.out 2>&1 || {
+  echo "write failed:"
   cat tmp/demo-submit.out
   exit 1
 }
@@ -90,9 +82,7 @@ sleep 0.4
 capture "write applied to the live buffer"
 
 echo ""
-echo "== human switches to auto mode; the agent keeps typing where it ended =="
-docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentTypeMode auto' Enter
-sleep 0.3
+echo "== the agent keeps typing where it ended =="
 bin/atm type "One word at a time, while you watch." --timeout 30 >tmp/demo-agent.out 2>&1 &
 FAKE=$!
 sleep 0.45

@@ -60,13 +60,4 @@ function M.find_all(text, needle, from, to)
   end
 end
 
--- Shortened one-line form of a text, for prompts and the debug panel.
-function M.preview(text, keep)
-  local out = tostring(text or ""):gsub("\n", "\\n")
-  if #out > (keep or 60) then
-    return out:sub(1, (keep or 60) - 3) .. "..."
-  end
-  return out
-end
-
 return M

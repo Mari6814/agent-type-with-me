@@ -28,4 +28,8 @@ vim.opt.writebackup = false
 vim.opt.updatetime = 250
 vim.opt.number = true
 
+-- the sandbox runs on the host repo mounted at /workspace: never wire the
+-- MCP into it with container paths (tests opt in per case)
+vim.g.agent_type_mcp = false
+
 vim.api.nvim_set_hl(0, "AgentTypeCaret", { default = true, reverse = true })

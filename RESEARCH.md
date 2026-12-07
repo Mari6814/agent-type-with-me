@@ -13,7 +13,7 @@ Requirements gathered from the objective:
    still in the buffer, so an edit by the human makes the agent's write fail
    instead of landing in the wrong place;
 4. the human can talk to the agent **by typing** — any comment, no fixed
-   style, is a candidate message the agent reads and judges; `:AgentTypeAsk`
+   style, is a candidate message the agent reads and judges; `:'<,'>AgentType`
    is the explicit form. The request carries the marked text or the cursor
    line — never a position the agent has to compute;
 5. the agent is **notified when the human types**, buffered so bursts do not
@@ -88,7 +88,7 @@ bind mount — with zero dependencies.
 
 ## Design and how it meets each requirement
 
-**Every buffer, never a file.** `:AgentTypeStart` attaches
+**Every buffer, never a file.** `:AgentType` attaches
 (`nvim_buf_attach`) to every normal, listed buffer of the nvim instance and
 to each one opened later. Each change publishes a snapshot of that buffer
 (`buffers/<nr>.txt`) that is exactly the buffer text, so what the agent
@@ -108,7 +108,7 @@ it is directed at it, and processes it: a push that replaces the changed text
 handles it automatically; anything else is acknowledged with `atm handled`
 (id or all, optionally with a note that flashes in the message area). Handled
 state never depends on `:w` — the file on disk is the human's business.
-`:AgentTypeAsk [prompt]` is the explicit channel: it records the **marked
+`:'<,'>AgentType [prompt]` is the explicit channel: it records the **marked
 text** (the last visual selection) or the **cursor line** with the prompt,
 anchored with extmarks so it follows edits.
 
@@ -135,32 +135,31 @@ writes again.
 
 **Human → agent notifications.** Human edits are debounced (~400 ms quiet
 window, 2 s hard cap) into one `human_edit` event carrying the buffer and
-line range; requests, review decisions and session start/stop are events
+line range; requests and session start/stop are events
 too. `atm wait` blocks until the next event, with no time limit unless
 `--timeout` is given.
 
-**Review gate.** Sessions start in `auto`: writes apply directly, and the
-text-match check is the safety net (`review` is the opt-in for cautious
-moods). In `review` mode every buffer write parks behind a floating prompt
-(`y/n/a/q`) that shows the quoted text and its replacement; `a` switches to
-`auto`. Closing the prompt any other way rejects the write; `handled` (an
-acknowledgement, not a write) is never gated.
+**No review gate.** Writes always apply directly; the text-match check is
+the safety net, and nvim's own `u` takes back a whole agent write.
 
 **One binary.** `bin/atm` is the only executable: the CLI, and `atm mcp`,
 an MCP stdio server with one tool per command that runs the same entry point
-in-process, so the two surfaces cannot drift. Registration is one step from
-either side: `:AgentTypeMcp [claude|opencode|all]` starts the session and
-wires the harnesses the project already uses (`.claude`/`.mcp.json` →
-claude, `.opencode`/`opencode.json` → opencode, both when both; the shell
-form is `atm install-mcp --harness …`). It writes into the project root:
+in-process, so the two surfaces cannot drift. Registration is part of
+starting: `:AgentType` wires the harnesses the project already uses
+(`.claude`/`.mcp.json` → claude, `.opencode`/`opencode.json` → opencode,
+both when both), asks in a popup when it finds neither, and removes what it
+wired when the session stops (the shell form is `atm install-mcp
+--harness …`). It writes into the project root:
 `.mcp.json` (claude code, stdio server), `.claude/settings.json` (tool
 allowlist so nothing needs confirmation) and `.opencode/opencode.json`
 (opencode, in its own file so hand-written root configs stay untouched).
 Both harnesses start `atm mcp` from the project root, so session discovery
 scopes the agent to the right session without `--dir`; the MCP handshake's
-instructions teach the agent to listen (atm_wait), read changes, judge and
-only then type. `:AgentType` is the short form of `:AgentTypeStart`, and
-`:AgentTypeAsk` starts the session when none is running.
+instructions teach the agent to keep a wait running in the background
+(`atm wait` as a background shell command, or atm_wait), read changes,
+judge and only then type; status and wait results end with a `next:` line
+that repeats it. A `:AgentType` with a range or prompt starts the session
+when none is running.
 `python/atm_core.py` holds the protocol logic (stdlib only);
 `python/atm_mcp.py` the MCP wrapper.
 
@@ -217,20 +216,18 @@ only then type. `:AgentType` is the short form of `:AgentTypeStart`, and
 | `t_stale`          | `stale_text`, `ambiguous_text`, `no_such_request`, `bad_arg_expect`; buffer untouched |
 | `t_interrupt`      | typing inside the agent's text fails the call and undoes the write; typing before it does not |
 | `t_changes`        | a typed comment (no marker) is an unhandled change with text; bursts merge; a replacing push handles it; `atm handled` acknowledges |
-| `t_ask`            | `:AgentTypeAsk` carries the marked text, or the cursor line without a mark |
+| `t_ask`            | `:'<,'>AgentType` carries the marked text, or the cursor line without a range; old marks are ignored |
 | `t_buffers`        | buffers opened later are shared; `--buffer`; default = latest request's buffer |
 | `t_requests_close` | a write that replaces a request's text closes it; `--request` scopes an ambiguous quote |
-| `t_review`         | review is opt-in; prompt blocks until `y`; `n` rejects; `a` switches to auto; `:AgentTypeAnswer` |
 | `t_wait`           | `atm wait` blocks, ends on an edit and on session stop          |
 | `t_undo`           | human `u` reverts the last agent write; the agent is notified    |
 | `t_stop`           | stop undoes a write in progress (`!` keeps it); late calls fail, never hang |
 | `t_note`            | a write's `--note` is flashed and published; notes are capped; `handled` never touches the buffer |
 | `t_limits`         | size limits, `type` before any `push`, default buffer with two buffers |
-| `t_debug`          | opt-in debug panel shows the traffic                             |
 | `t_typing_speed`   | animation pacing and its cap; speed 0 is instant                 |
 | `t_mcp_live`       | `atm mcp` tools drive the live buffer end-to-end; the instructions teach listening |
 | `t_install_mcp`    | `atm install-mcp` writes the three configs, idempotently, preserving unrelated content |
-| `t_mcp_cmd`        | `:AgentType` starts; `:AgentTypeMcp` registers claude/opencode/all, auto-detected from the project; `:AgentTypeAsk` auto-starts the session |
+| `t_mcp_cmd`        | `:AgentType` starts and registers the MCP: detected, preset, or picked in a popup; pre-existing wiring kept; a prompt auto-starts the session |
 
 Host-side unit tests (`python3 -m unittest discover -s tests/unit`) cover
 the CLI and protocol logic against a fake plugin: project keys and session
@@ -252,11 +249,11 @@ Files under the session dir
 (`${ATM_DIR:-${TMPDIR:-/tmp}/type-with-me/<project>-<hash>}`):
 
 ```
-state.json           live state: mode, revision, nonce, last_seq, buffers, caret, requests_open, changes_open, note, ...
+state.json           live state: revision, nonce, last_seq, buffers, caret, requests_open, changes_open, note, ...
 buffers/<nr>.txt     exact text of each shared buffer (unsaved edits too)
 req-%06d.json        agent request  {seq, nonce, op, args, echo}
 resp-%06d.json       nvim response  {seq, echo, ok, revision?, error?, detail?}
-notifications.jsonl  human feed: human_edit, human_request, review, session_start, session_stop
+notifications.jsonl  human feed: human_edit, human_request, session_start, session_stop
 requests.json        [{id, source, prompt, buffer, region?, cursor, open, at}]
 changes.json         [{id, buffer, first, last, text, open, at, revision, handled_at?}]
 events.log           audit log of every applied/rejected write and state change
@@ -272,18 +269,14 @@ AGENT.md             the briefing for the agent
 - Every debounced human edit burst becomes an unhandled change (merged with
   overlapping ones); `atm changes` lists them with their text, a push that
   replaces a change's region handles it, and `atm handled` acknowledges the
-  rest. `handled` is ledger state, so review mode never gates it.
+  rest. `handled` is ledger state, not a buffer write.
 - Error codes a failed call names: `stale_text`, `ambiguous_text`,
   `interrupted_by_human`, `no_such_request`, `no_such_change`,
   `no_such_buffer`, `buffer_required`, `no_position`, `too_large`,
-  `bad_arg_*`, `stale_nonce`, `stale_seq`, `rejected_by_user`,
-  `session_stopped`.
+  `bad_arg_*`, `stale_nonce`, `stale_seq`, `session_stopped`.
 - Size caps: 4000 bytes per push (`--expect` and `--text`), 200 per
   `type`, 80 per `--note`, 4000 per stored change text (`g:agent_type_*`
   overrides).
-- Modes: `auto` is the default — writes apply directly, the text-match
-  check is the safety net; `review` (opt-in) prompts for every buffer
-  write with y/n/a/q in a floating prompt.
 
 ## File placement (linux & mac)
 

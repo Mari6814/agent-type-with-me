@@ -63,7 +63,7 @@ run: build image
 	@echo "  bin/atm push --expect \"Hello from the human.\" --text \"Hello from the agent.\""
 	@echo "  bin/atm wait                          # block until the human edits or asks"
 	@echo ""
-	@sandbox/nvim-docker nvim demo/README.md -c 'AgentTypeStart review'
+	@sandbox/nvim-docker nvim demo/README.md -c 'AgentType'
 
 # visual demo: nvim TUI in tmux, fake agent typing live, screen captured
 demo: image

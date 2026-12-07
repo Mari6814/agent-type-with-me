@@ -10,7 +10,7 @@
 #       ${TMPDIR:-/tmp}/type-with-me/<name>-<sha256(cwd)[:8]>
 #     (the atm CLI computes the identical path; or override with $ATM_DIR)
 #
-#   sandbox/nvim-isolated nvim demo/README.md -c 'AgentTypeStart auto'
+#   sandbox/nvim-isolated nvim demo/README.md -c 'AgentType'
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

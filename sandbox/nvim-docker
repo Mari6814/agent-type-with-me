@@ -13,7 +13,7 @@
 #
 # Any arguments are passed to nvim, e.g.:
 #   sandbox/nvim-docker nvim --headless demo/README.md --listen /state/nvim.sock
-#   -c 'AgentTypeStart auto'
+#   -c 'AgentType'
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

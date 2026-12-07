@@ -2,7 +2,7 @@
 --
 -- Files under the session dir ($ATM_DIR or
 -- ${TMPDIR:-/tmp}/type-with-me/<project key>, see util.default_dir):
---   state.json           live state (buffers, revision, nonce, mode, ...)
+--   state.json           live state (buffers, revision, nonce, ...)
 --   buffers/<nr>.txt     exact snapshot of each shared buffer, unsaved edits too
 --   req-%06d.json        agent request written by the CLI  {seq, nonce, op, args, echo}
 --   resp-%06d.json       plugin response: ok, or an error the agent must handle
@@ -32,7 +32,6 @@
 
 local util = require("agent_type.util")
 local ops = require("agent_type.ops")
-local review = require("agent_type.review")
 
 local api = vim.api
 local uv = vim.uv or vim.loop
@@ -48,11 +47,10 @@ local S = {
   revision = 0,
   nonce = nil,
   last_seq = 0,
-  mode = "auto",
   caret = nil, -- {buf, lnum, col}: where the agent types next
   buffers = {}, -- [bufnr] = true for every shared buffer
   ticks = {}, -- [bufnr] = changedtick right after the plugin's own change
-  requests = {}, -- the human's :AgentTypeAsk requests, oldest first
+  requests = {}, -- the human's :AgentType requests, oldest first
   changes = {}, -- the human's buffer changes, oldest first
   last_request_buf = nil,
   last_note = nil, -- {text, at}: the last note flashed to the human
@@ -71,13 +69,10 @@ local S = {
   ns = nil, -- what is drawn: agent caret, in-flight block
   human_ns = nil, -- the unhandled-change tints
   anchor_ns = nil, -- positions that must survive redraws
-  traffic = {},
-  debug = nil,
-  mcp = nil, -- {root, harness}: what :AgentTypeMcp wired; removed on stop
+  mcp = nil, -- {root, harness}: the MCP this session wired; removed on stop
   typing_ms = 25,
   typing_cap_ms = 700,
   drip = nil, -- the write being typed right now
-  pending = nil, -- the request parked behind the review prompt
   applying = nil, -- buffer the plugin itself is changing right now
   interrupted = false,
 }
@@ -91,74 +86,15 @@ end
 
 -- ------------------------------------------------------------ agent notes
 
--- A short comment the agent attaches to a write; flashed in the message
--- area for a few seconds so the human can keep their eyes on the text.
+-- A short comment from the agent: what it is doing, or its whole answer.
+-- Shown in the message area until something else is, and kept in
+-- :messages so an answer can be read again.
 local function flash_note(text)
   if not text or text == "" then
     return
   end
   S.last_note = { text = text, at = util.now() }
-  api.nvim_echo({ { "agent: " .. text, "Comment" } }, false, {})
-  vim.defer_fn(function()
-    api.nvim_echo({ { "" } }, false, {})
-  end, 3000)
-end
-
--- Optional debug side panel: only opened when the human asks for it. It shows
--- the protocol traffic in a read-only right-hand split; nothing is written.
-local function render_debug()
-  if not S.debug or not S.debug.buf or not api.nvim_buf_is_valid(S.debug.buf) then
-    return
-  end
-  pcall(api.nvim_set_option_value, "modifiable", true, { buf = S.debug.buf })
-  api.nvim_buf_set_lines(S.debug.buf, 0, -1, false, S.traffic)
-  pcall(api.nvim_set_option_value, "modifiable", false, { buf = S.debug.buf })
-end
-
-local function log_traffic(line)
-  S.traffic[#S.traffic + 1] = string.format("%s  %s", os.date("%H:%M:%S"), line)
-  if #S.traffic > 200 then
-    table.remove(S.traffic, 1)
-  end
-  render_debug()
-end
-
-local function debug_win()
-  if not S.debug or not S.debug.buf then
-    return nil
-  end
-  for _, w in ipairs(api.nvim_list_wins()) do
-    if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == S.debug.buf then
-      return w
-    end
-  end
-  return nil
-end
-
-function M.debug_toggle()
-  if not S.active then
-    vim.notify("agent_type: no active session", vim.log.levels.WARN)
-    return false
-  end
-  local w = debug_win()
-  if w then
-    pcall(api.nvim_win_close, w, true)
-    vim.notify("agent_type: debug panel hidden")
-    return true
-  end
-  if not S.debug or not S.debug.buf or not api.nvim_buf_is_valid(S.debug.buf) then
-    local buf = api.nvim_create_buf(false, true)
-    pcall(api.nvim_buf_set_name, buf, "agent_type://debug")
-    S.debug = { buf = buf }
-  end
-  local ok, win = pcall(api.nvim_open_win, S.debug.buf, false, { split = "right" })
-  if ok and win then
-    pcall(api.nvim_win_set_width, win, 64)
-    pcall(api.nvim_set_option_value, "winfixwidth", true, { win = win })
-    S.debug.win = win
-  end
-  render_debug()
-  return true
+  api.nvim_echo({ { "agent: " .. text, "Comment" } }, true, {})
 end
 
 local function respond(seq, obj, echo)
@@ -169,14 +105,6 @@ local function respond(seq, obj, echo)
     obj.echo = echo
   end
   util.write_json(string.format("%s/resp-%06d.json", S.dir, seq), obj)
-  log_traffic(
-    string.format(
-      "<- #%d %s",
-      seq,
-      obj.ok and ("ok (revision " .. tostring(obj.revision) .. ")")
-        or ("error: " .. tostring(obj.error))
-    )
-  )
 end
 
 local function prune_responses()
@@ -263,7 +191,6 @@ local function state_obj()
   return {
     active = true,
     session = S.session,
-    mode = S.mode,
     revision = S.revision,
     nonce = S.nonce,
     last_seq = S.last_seq,
@@ -420,6 +347,23 @@ local function last_selection(buf)
   }
 end
 
+-- The text a :AgentType range marks. From visual mode ('<,'> matching the
+-- range) it is the exact selection; any other range is whole lines. Never
+-- read from old '< '> marks: a plain :AgentType must not pick those up.
+local function range_selection(buf, range)
+  if not range then
+    return nil
+  end
+  local s = api.nvim_buf_get_mark(buf, "<")
+  local e = api.nvim_buf_get_mark(buf, ">")
+  if s[1] ~= range[1] or e[1] ~= range[2] then
+    local n = api.nvim_buf_line_count(buf)
+    local l1, l2 = math.max(1, math.min(range[1], n)), math.max(1, math.min(range[2], n))
+    return { l1, 0, l2, #line_text(buf, l2), true }
+  end
+  return last_selection(buf)
+end
+
 local function selection_text(buf, sel)
   local lines = api.nvim_buf_get_lines(buf, sel[1] - 1, sel[3], false)
   local out
@@ -476,12 +420,12 @@ local function write_requests()
   util.write_json(S.dir .. "/requests.json", list)
 end
 
--- A request is the human being EXPLICIT: :AgentTypeAsk, with the marked text
+-- A request is the human being EXPLICIT: :AgentType, with the marked text
 -- (region) or, when nothing is marked, the line the cursor was on. Ordinary
 -- typed comments need no marker: they surface as unhandled changes the agent
 -- reads and judges.
-local function new_request(buf, source, prompt)
-  local sel = last_selection(buf)
+local function new_request(buf, source, prompt, range)
+  local sel = range_selection(buf, range)
   local cur = human_cursor(buf) or { 1, 0 }
   local req = {
     id = 0,
@@ -521,14 +465,6 @@ local function announce_request(req)
   req.id = note.n
   write_requests()
   log_event("human_request", string.format("buf=%d %s: %s", req.buffer.nr, req.source, req.prompt))
-  log_traffic(
-    string.format(
-      "you  asked (buffer %d, %s): %s",
-      req.buffer.nr,
-      req.region and "marked text" or "cursor line",
-      req.prompt
-    )
-  )
 end
 
 -- ------------------------------------------------------ unhandled changes
@@ -873,14 +809,8 @@ local function undo_write(d)
   end
   local keep = util.human_insertions(d.typed, ops.range_text(lines_of(d.buf), lp, rp))
   S.applying = d.buf
-  local ok = set_text_keeping_views(
-    d.buf,
-    lp[1],
-    lp[2],
-    rp[1],
-    rp[2],
-    ops.split_lines(d.expect .. keep)
-  )
+  local ok =
+    set_text_keeping_views(d.buf, lp[1], lp[2], rp[1], rp[2], ops.split_lines(d.expect .. keep))
   S.applying = nil
   if not ok then
     return false
@@ -956,9 +886,6 @@ local function stop_write(d, code, detail, undo)
     d.seq,
     { ok = false, error = code, detail = detail, reverted = reverted, revision = S.revision },
     d.echo
-  )
-  log_traffic(
-    string.format("<- #%d error: %s%s", d.seq, code, reverted and " (write undone)" or "")
   )
   write_snapshot(d.buf)
   write_state()
@@ -1194,19 +1121,32 @@ local function begin_type(seq, echo, args)
 end
 
 -- handled: the agent marks one change (or all) as processed. This is ledger
--- state, not a buffer write, so review mode never gates it.
+-- state, not a buffer write.
 local function apply_handled(seq, echo, args)
   local err, detail = check_note(args)
   if err then
     return nil, err, detail
   end
   local marked = {}
+  local closes = {}
   if args.all then
     for _, ch in ipairs(S.changes) do
       if ch.open then
         marked[#marked + 1] = ch
       end
     end
+    for _, r in ipairs(S.requests) do
+      if r.open then
+        closes[#closes + 1] = r
+      end
+    end
+  elseif type(args.request) == "number" then
+    -- answering a request with only a note: close it, the buffer stays
+    local r = find_request(args.request)
+    if not r or not r.open then
+      return nil, "no_such_request", "no open request with id " .. tostring(args.request)
+    end
+    closes[1] = r
   elseif type(args.id) == "number" then
     for _, ch in ipairs(S.changes) do
       if ch.id == args.id then
@@ -1221,15 +1161,23 @@ local function apply_handled(seq, echo, args)
       return nil, "no_such_change", "no open change with id " .. tostring(args.id)
     end
   else
-    return nil, "bad_arg_id", "pass the change id (see atm changes) or all"
+    return nil, "bad_arg_id", "pass a change id (see atm changes), a request id, or all"
   end
   for _, ch in ipairs(marked) do
     close_change(ch)
   end
   write_changes()
-  flash_note(
-    args.note or string.format("handled %s", args.all and "your changes" or ("change " .. args.id))
-  )
+  for _, r in ipairs(closes) do
+    r.open = false
+    r.closed_at = util.now()
+  end
+  if #closes > 0 then
+    write_requests()
+  end
+  local what = args.all and "everything open"
+    or args.request and ("your request " .. args.request)
+    or ("change " .. args.id)
+  flash_note(args.note or ("handled " .. what))
   write_state()
   respond(
     seq,
@@ -1253,57 +1201,6 @@ local function apply_request(seq, echo, op, args)
   return nil, "unknown_op", "ops are push, type and handled"
 end
 
-local function describe(op, args)
-  local buf = args.buf and ("[buffer " .. tostring(args.buf) .. "] ") or ""
-  if op == "push" then
-    return string.format(
-      "%s%s  ->  %s",
-      buf,
-      ops.preview(args.expect, 80),
-      ops.preview(args.text, 80)
-    )
-  end
-  if op == "handled" then
-    return buf .. "handled " .. (args.all and "all" or ("#" .. tostring(args.id)))
-  end
-  return buf .. ops.preview(args.text, 80)
-end
-
-local function finish_review(decision)
-  local pending = S.pending
-  S.pending = nil
-  if not pending then
-    return
-  end
-  local echo = pending.echo
-  log_notification("review", { seq = pending.seq, op = pending.op, decision = decision })
-  if decision == "stop" then
-    log_event("reject", string.format("seq=%d op=%s err=session_stopped", pending.seq, pending.op))
-    respond(pending.seq, { ok = false, error = "session_stopped", revision = S.revision }, echo)
-    M.stop("user_stop")
-    return
-  end
-  if decision == "accept_all" then
-    S.mode = "auto"
-    log_event("mode", "auto (accept_all)")
-    write_state()
-  end
-  if decision == "accept" or decision == "accept_all" then
-    local ok, applied, err, detail =
-      pcall(apply_request, pending.seq, echo, pending.op, pending.args)
-    if not ok or not applied then
-      local code = ok and err or "internal_error"
-      local why = ok and detail or tostring(applied):sub(1, 120)
-      log_event("reject", string.format("seq=%d op=%s err=%s", pending.seq, pending.op, code))
-      respond(pending.seq, { ok = false, error = code, detail = why, revision = S.revision }, echo)
-    end
-  else
-    log_event("reject", string.format("seq=%d op=%s err=rejected_by_user", pending.seq, pending.op))
-    respond(pending.seq, { ok = false, error = "rejected_by_user", revision = S.revision }, echo)
-    write_state()
-  end
-end
-
 local function process(seq, req)
   local echo = type(req) == "table" and req.echo or nil
   if type(req) ~= "table" or type(req.op) ~= "string" then
@@ -1316,7 +1213,6 @@ local function process(seq, req)
     write_state()
   end
   local args = type(req.args) == "table" and req.args or {}
-  log_traffic(string.format("-> #%d %s  %s", seq, req.op, describe(req.op, args)))
   if req.nonce ~= S.nonce then
     reject("stale_nonce", "the buffer changed since this request was prepared; re-read state")
     return true
@@ -1325,24 +1221,6 @@ local function process(seq, req)
   if req.op ~= "push" and req.op ~= "type" and req.op ~= "handled" then
     reject("unknown_op", "ops are push, type and handled")
     return true
-  end
-
-  -- review mode gates buffer writes only; `handled` is ledger state
-  if S.mode == "review" and (req.op == "push" or req.op == "type") then
-    S.pending = { seq = seq, op = req.op, args = args, echo = echo }
-    local shown = review.open({
-      seq = seq,
-      op = req.op,
-      where = args.buf and ("buffer " .. tostring(args.buf)) or "buffer of the latest request",
-      preview = describe(req.op, args),
-    }, finish_review)
-    if not shown then
-      respond(seq, { ok = false, error = "review_unavailable", revision = S.revision }, echo)
-      S.pending = nil
-      return true
-    end
-    log_event("review_pending", "seq=" .. seq)
-    return false
   end
 
   -- defensive: a plugin bug must surface as a failed tool call, never a hang
@@ -1361,7 +1239,7 @@ local function process(seq, req)
 end
 
 function M._poll()
-  if not S.active or S.pending or S.drip then
+  if not S.active or S.drip then
     return
   end
   local names = util.list_dir(S.dir, "req-")
@@ -1424,9 +1302,6 @@ local function on_lines(buf, _, tick, firstline, lastline, new_lastline)
   log_event(
     "human_edit",
     string.format("buf=%d rev=%d lines %d-%d", buf, S.revision, firstline + 1, last_touched + 1)
-  )
-  log_traffic(
-    string.format("you  edited buffer %d, lines %d-%d", buf, firstline + 1, last_touched + 1)
   )
   schedule_notify(buf, firstline, math.max(lastline, new_lastline))
 end
@@ -1510,8 +1385,6 @@ end
 local function write_agent_brief()
   local tool = tool_path()
   local session_dir = os.getenv("ATM_HOST_STATE") or S.dir
-  local mode_line = S.mode == "review" and "review (you confirm every write)"
-    or "auto (writes apply directly)"
   local lines = {
     "# agent-type-with-me — live session",
     "",
@@ -1519,7 +1392,6 @@ local function write_agent_brief()
     "and type into them with the tool below. Files on disk are NOT written;",
     "only the live buffers change (saving stays the human's job).",
     "",
-    "- mode:       " .. mode_line,
     "- session:    " .. session_dir,
     "- tool:       " .. tool,
     "",
@@ -1589,15 +1461,135 @@ local function save_mcp_record()
   end
 end
 
+-- Remove the MCP entries this session wired. Never throws: a stop must
+-- run to the end even when the CLI is gone or fails.
+local function unwire_mcp(mcp)
+  local cli = util.plugin_root() .. "/bin/atm"
+  local ok, out =
+    pcall(vim.fn.system, { cli, "uninstall-mcp", "--root", mcp.root, "--harness", mcp.harness })
+  if not ok or vim.v.shell_error ~= 0 then
+    vim.notify(
+      "agent_type: uninstall-mcp failed in " .. mcp.root .. ": " .. vim.trim(tostring(out)),
+      vim.log.levels.WARN
+    )
+  end
+end
+
+-- Is the agent-type server already wired for `harness` in `root`? Such
+-- wiring was not made by this session, so the session must not remove it.
+local function mcp_wired(root, harness)
+  local function has_server(path, ...)
+    if not uv.fs_stat(path) then
+      return false
+    end
+    local node = util.read_json(path)
+    for _, key in ipairs({ ... }) do
+      if type(node) ~= "table" then
+        return false
+      end
+      node = node[key]
+    end
+    return type(node) == "table" and node["agent-type"] ~= nil
+  end
+  if harness == "claude" then
+    return has_server(root .. "/.mcp.json", "mcpServers")
+  end
+  return has_server(root .. "/.opencode/opencode.json", "mcp", "servers")
+end
+
+-- Register the MCP for `which` (claude, opencode or all) in `root`, until
+-- the session stops. Wiring that was there before stays on stop.
+local function register_mcp(root, which)
+  -- the CLI of THIS plugin: it knows how to merge without clobbering
+  local cli = util.plugin_root() .. "/bin/atm"
+  -- wiring that was there before (a shell `atm install-mcp`, or one the
+  -- user wrote) is not this session's to remove on stop; a crashed
+  -- session's wiring was adopted at start (S.mcp) and stays owned
+  local owned = {}
+  for _, h in ipairs(which == "all" and { "claude", "opencode" } or { which }) do
+    owned[h] = not mcp_wired(root, h)
+  end
+  if S.mcp and S.mcp.root == root then
+    -- an earlier registration in this root stays owned
+    for _, h in ipairs(S.mcp.harness == "all" and { "claude", "opencode" } or { S.mcp.harness }) do
+      owned[h] = true
+    end
+  end
+  local out = vim.fn.system({ cli, "install-mcp", "--root", root, "--harness", which })
+  if vim.v.shell_error ~= 0 then
+    vim.notify("agent_type: install-mcp failed: " .. vim.trim(out), vim.log.levels.ERROR)
+    return false
+  end
+  if S.mcp and S.mcp.root ~= root then
+    unwire_mcp(S.mcp)
+  end
+  local remove = (owned.claude and owned.opencode) and "all"
+    or (owned.claude and "claude")
+    or (owned.opencode and "opencode")
+    or nil
+  S.mcp = remove and { root = root, harness = remove } or nil
+  save_mcp_record()
+  vim.notify(
+    "agent_type: mcp registered ("
+      .. which
+      .. ") in "
+      .. root
+      .. (remove and " until the session stops" or " (it was there before: kept on stop)")
+  )
+  return true
+end
+
+-- The MCP lives as long as the session. Already wired, or a .claude or
+-- .opencode setup in the project: wire that without asking. Nothing found:
+-- ask which setup to create. g:agent_type_mcp = claude|opencode|all picks
+-- without asking; v:false never wires.
+local function wire_mcp()
+  local setting = vim.g.agent_type_mcp
+  if setting == false or setting == 0 then
+    return
+  end
+  local root = vim.g.agent_type_mcp_root or util.project_root(uv.cwd() or ".")
+  -- absolute: the stop-time uninstall must hit the same dir after a :cd
+  root = vim.fn.fnamemodify(root, ":p"):gsub("(.)/$", "%1")
+  local which
+  if setting == "claude" or setting == "opencode" or setting == "all" then
+    which = setting
+  else
+    local claude = mcp_wired(root, "claude")
+      or uv.fs_stat(root .. "/.claude")
+      or uv.fs_stat(root .. "/.mcp.json")
+    local opencode = mcp_wired(root, "opencode")
+      or uv.fs_stat(root .. "/.opencode")
+      or uv.fs_stat(root .. "/opencode.json")
+      or uv.fs_stat(root .. "/opencode.jsonc")
+    which = (claude and opencode) and "all" or (claude and "claude") or (opencode and "opencode")
+  end
+  if which then
+    register_mcp(root, which)
+    return
+  end
+  local labels = {
+    claude = "claude code (.mcp.json)",
+    opencode = "opencode (.opencode/opencode.json)",
+    all = "both",
+    none = "none: no MCP this session",
+  }
+  vim.ui.select({ "claude", "opencode", "all", "none" }, {
+    prompt = "agent_type: no agent setup in " .. root .. ". Register the MCP for:",
+    format_item = function(item)
+      return labels[item]
+    end,
+  }, function(choice)
+    if choice and choice ~= "none" and S.active then
+      register_mcp(root, choice)
+    end
+  end)
+end
+
 function M.start(opts)
   opts = opts or {}
   if S.active then
     vim.notify("agent_type: session already active", vim.log.levels.WARN)
-    return false
-  end
-  local mode = opts.mode or "auto"
-  if mode ~= "auto" and mode ~= "review" then
-    vim.notify("agent_type: mode must be 'auto' or 'review'", vim.log.levels.ERROR)
     return false
   end
   local dir = opts.dir or vim.g.agent_type_dir or util.default_dir()
@@ -1639,7 +1631,6 @@ function M.start(opts)
   S.session = util.nonce()
   S.revision = 0
   S.last_seq = 0
-  S.mode = mode
   S.caret = nil
   S.buffers = {}
   S.ticks = {}
@@ -1647,13 +1638,11 @@ function M.start(opts)
   S.changes = {}
   S.last_note = nil
   S.last_request_buf = nil
-  S.pending = nil
   S.pending_notify = nil
   S.notify_deadline = nil
   S.notify_count = 0
   S.started_at = util.now()
   S.interrupted = false
-  S.traffic = {}
   S.drip = nil
   -- reentrant: wiring a crashed session left behind is ours to remove now
   local record = util.read_json(dir .. "/mcp.json")
@@ -1729,69 +1718,18 @@ function M.start(opts)
   write_state()
   local tool, session_dir = write_agent_brief()
   local shared = #shared_buffers()
-  log_event("session_start", string.format("mode=%s buffers=%d", S.mode, shared))
-  log_traffic(string.format("session started (%s), %d buffer(s) shared", S.mode, shared))
-  log_notification("session_start", { mode = S.mode, buffers = shared })
-  -- one-time hint: teach the harnesses in this repo to listen, once
-  local hint = ""
-  if not os.getenv("ATM_HOST_REPO") then
-    local root = util.project_root(uv.cwd() or ".")
-    local wired = uv.fs_stat(root .. "/.mcp.json")
-      or uv.fs_stat(root .. "/.opencode/opencode.json")
-      or uv.fs_stat(root .. "/opencode.json")
-    if not wired then
-      hint = "\nagent mcp: run :AgentTypeMcp (or '"
-        .. tool
-        .. " install-mcp') to wire your harnesses"
-    end
-  end
+  log_event("session_start", string.format("buffers=%d", shared))
+  log_notification("session_start", { buffers = shared })
   vim.notify(
     string.format(
-      "agent_type: live on %d buffer(s) (%s)\nagent briefing: %s/AGENT.md\nagent tool: %s%s",
+      "agent_type: live on %d buffer(s)\nagent briefing: %s/AGENT.md\nagent tool: %s",
       shared,
-      S.mode,
       session_dir,
-      tool,
-      hint
+      tool
     )
   )
+  wire_mcp()
   return true
-end
-
--- Remove the MCP entries :AgentTypeMcp wired. Never throws: a stop must
--- run to the end even when the CLI is gone or fails.
-local function unwire_mcp(mcp)
-  local cli = util.plugin_root() .. "/bin/atm"
-  local ok, out =
-    pcall(vim.fn.system, { cli, "uninstall-mcp", "--root", mcp.root, "--harness", mcp.harness })
-  if not ok or vim.v.shell_error ~= 0 then
-    vim.notify(
-      "agent_type: uninstall-mcp failed in " .. mcp.root .. ": " .. vim.trim(tostring(out)),
-      vim.log.levels.WARN
-    )
-  end
-end
-
--- Is the agent-type server already wired for `harness` in `root`? Such
--- wiring was not made by this session, so the session must not remove it.
-local function mcp_wired(root, harness)
-  local function has_server(path, ...)
-    if not uv.fs_stat(path) then
-      return false
-    end
-    local node = util.read_json(path)
-    for _, key in ipairs({ ... }) do
-      if type(node) ~= "table" then
-        return false
-      end
-      node = node[key]
-    end
-    return type(node) == "table" and node["agent-type"] ~= nil
-  end
-  if harness == "claude" then
-    return has_server(root .. "/.mcp.json", "mcpServers")
-  end
-  return has_server(root .. "/.opencode/opencode.json", "mcp", "servers")
 end
 
 function M.stop(reason, opts)
@@ -1805,14 +1743,6 @@ function M.stop(reason, opts)
   end
   flush_notify()
   local detail = "the human stopped the session"
-  if S.pending then
-    respond(
-      S.pending.seq,
-      { ok = false, error = "session_stopped", detail = detail, revision = S.revision },
-      S.pending.echo
-    )
-    S.pending = nil
-  end
   -- drain requests that raced in just before the stop: they must get a
   -- failed tool call, never a silent timeout
   for _, name in ipairs(util.list_dir(S.dir, "req-") or {}) do
@@ -1829,7 +1759,6 @@ function M.stop(reason, opts)
     end
     util.unlink(path)
   end
-  review.close_all()
   if S.timer then
     S.timer:stop()
     S.timer:close()
@@ -1847,7 +1776,7 @@ function M.stop(reason, opts)
   for _, buf in ipairs(shared_buffers()) do
     unshare_buffer(buf)
   end
-  -- the MCP lives as long as the session: unwire what :AgentTypeMcp wired
+  -- the MCP lives as long as the session: unwire what the start wired
   if S.mcp then
     unwire_mcp(S.mcp)
     S.mcp = nil
@@ -1862,7 +1791,6 @@ function M.stop(reason, opts)
   util.rmdir(dir .. "/buffers")
   log_notification("session_stop", { reason = reason or "ok" })
   log_event("session_stop", reason or "ok")
-  log_traffic(string.format("session stopped (%s)", reason or "ok"))
   util.write_json(dir .. "/state.json", {
     active = false,
     session = S.session,
@@ -1873,25 +1801,11 @@ function M.stop(reason, opts)
   vim.notify("agent_type: stopped (" .. (reason or "ok") .. ")")
 end
 
-function M.set_mode(mode)
-  if mode ~= "auto" and mode ~= "review" then
-    return false
-  end
-  S.mode = mode
-  if S.active then
-    write_state()
-    write_agent_brief()
-  end
-  log_event("mode", mode)
-  vim.notify("agent_type: mode = " .. mode)
-  return true
-end
-
--- :AgentTypeAsk [prompt] — send an explicit request about the marked text (or,
--- when nothing is marked, the cursor line). Asking starts the session.
-function M.ask(prompt)
+-- :'<,'>AgentType [prompt] — send the marked text (or, without a range, the
+-- cursor line) to the agent. Starts the session when none is running.
+function M.ask(prompt, range)
   if not S.active then
-    if not M.start({ mode = "auto" }) then
+    if not M.start() then
       return false
     end
   end
@@ -1900,7 +1814,7 @@ function M.ask(prompt)
     vim.notify("agent_type: this buffer is not shared", vim.log.levels.WARN)
     return false
   end
-  local req = new_request(buf, "command", prompt or "")
+  local req = new_request(buf, "command", prompt or "", range)
   announce_request(req)
   vim.notify(
     string.format("agent_type: request sent (%s)", req.region and "marked text" or "cursor line")
@@ -1908,146 +1822,13 @@ function M.ask(prompt)
   return true
 end
 
--- :AgentTypeMcp [claude|opencode|all] — one command for the whole setup:
--- start the session (when none is running) and register the MCP for the
--- harnesses this project already uses (.claude → claude, .opencode or an
--- opencode.json → opencode, both when both are found). An argument picks.
-function M.mcp(arg)
-  arg = vim.trim(arg or "")
-  if not S.active and not M.start({ mode = "auto" }) then
-    return false
-  end
-  local root = vim.g.agent_type_mcp_root or util.project_root(uv.cwd() or ".")
-  -- absolute: the stop-time uninstall must hit the same dir after a :cd
-  root = vim.fn.fnamemodify(root, ":p"):gsub("(.)/$", "%1")
-  local which = nil
-  if arg == "claude" or arg == "opencode" or arg == "all" then
-    which = arg
-  elseif arg ~= "" then
-    vim.notify("agent_type: harness must be claude, opencode or all", vim.log.levels.ERROR)
-    return false
-  else
-    local claude = uv.fs_stat(root .. "/.claude") or uv.fs_stat(root .. "/.mcp.json")
-    local opencode = uv.fs_stat(root .. "/.opencode")
-      or uv.fs_stat(root .. "/opencode.json")
-      or uv.fs_stat(root .. "/opencode.jsonc")
-    if claude and opencode then
-      which = "all"
-    elseif claude then
-      which = "claude"
-    elseif opencode then
-      which = "opencode"
-    end
-  end
-  if not which then
-    vim.notify(
-      "agent_type: no .claude or .opencode found in "
-        .. root
-        .. " — run with claude, opencode or all",
-      vim.log.levels.WARN
-    )
-    return false
-  end
-  -- the CLI of THIS plugin: it knows how to merge without clobbering
-  local cli = util.plugin_root() .. "/bin/atm"
-  -- wiring that was there before (a shell `atm install-mcp`, or one the
-  -- user wrote) is not this session's to remove on stop; a crashed
-  -- session's wiring was adopted at start (S.mcp) and stays owned
-  local owned = {}
-  for _, h in ipairs(which == "all" and { "claude", "opencode" } or { which }) do
-    owned[h] = not mcp_wired(root, h)
-  end
-  if S.mcp and S.mcp.root == root then
-    -- an earlier registration in this root stays owned
-    for _, h in ipairs(S.mcp.harness == "all" and { "claude", "opencode" } or { S.mcp.harness }) do
-      owned[h] = true
-    end
-  end
-  local out = vim.fn.system({ cli, "install-mcp", "--root", root, "--harness", which })
-  if vim.v.shell_error ~= 0 then
-    vim.notify("agent_type: install-mcp failed: " .. vim.trim(out), vim.log.levels.ERROR)
-    return false
-  end
-  if S.mcp and S.mcp.root ~= root then
-    unwire_mcp(S.mcp)
-  end
-  local remove = (owned.claude and owned.opencode) and "all"
-    or (owned.claude and "claude")
-    or (owned.opencode and "opencode")
-    or nil
-  S.mcp = remove and { root = root, harness = remove } or nil
-  save_mcp_record()
-  vim.notify(
-    "agent_type: mcp registered ("
-      .. which
-      .. ") in "
-      .. root
-      .. (remove and " until the session stops" or " (it was there before: kept on stop)")
-  )
-  return true
-end
-
-function M.answer(arg)
-  local map = { y = "accept", n = "reject", a = "accept_all", q = "stop", s = "stop" }
-  local decision = map[arg]
-  if not decision then
-    return false
-  end
-  if S.pending and review.is_open() then
-    review.decide(decision)
-    return true
-  end
-  if decision == "accept_all" then
-    return M.set_mode("auto")
-  end
-  return false
-end
-
-function M.status()
-  if not S.active then
-    print("agent_type: no active session")
-    return
-  end
-  local o = state_obj()
-  print(
-    string.format("mode:         %s\nrevision:     %d\nstate dir:    %s", o.mode, o.revision, S.dir)
-  )
-  print("buffers:")
-  for _, b in ipairs(o.buffers) do
-    local mark = (S.caret and S.caret.buf == b.nr) and "  <- agent" or ""
-    local changed = b.modified and " (modified)" or ""
-    print(
-      string.format(
-        "  [%d] %s%s%s",
-        b.nr,
-        b.bufname ~= "" and b.bufname or "(no name)",
-        changed,
-        mark
-      )
-    )
-  end
-  local note = o.note
-  local shown = "(none yet)"
-  if note then
-    shown = string.format("%s", note.text)
-  end
-  print(
-    string.format(
-      "interrupted:  %s\nopen requests: %d\nunhandled:    %d change(s)\nlast note:    %s",
-      S.interrupted and "yes (the human typed inside the agent's text)" or "no",
-      o.requests_open,
-      o.changes_open,
-      shown
-    )
-  )
-end
-
 function M.active()
   return S.active
 end
 
-function M.mode()
-  return S.mode
+-- Where the agent types next ({buf, lnum, col}), or nil. For the demo recorder.
+function M.caret()
+  return S.caret
 end
 
 return M

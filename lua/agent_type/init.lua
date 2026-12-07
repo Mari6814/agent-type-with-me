@@ -11,6 +11,7 @@ M.version = "0.3.0"
 -- The directory this plugin was installed into (its bin/ holds the agent CLI).
 M.root = util.plugin_root()
 
+-- Start the session and register the MCP for this project.
 function M.start(opts)
   return session.start(opts)
 end
@@ -19,28 +20,13 @@ function M.stop(reason, opts)
   return session.stop(reason, opts)
 end
 
-function M.set_mode(mode)
-  return session.set_mode(mode)
+function M.active()
+  return session.active()
 end
 
-function M.status()
-  session.status()
-end
-
-function M.answer(arg)
-  return session.answer(arg)
-end
-
-function M.ask(prompt)
-  return session.ask(prompt)
-end
-
-function M.mcp(arg)
-  return session.mcp(arg)
-end
-
-function M.debug_toggle()
-  return session.debug_toggle()
+-- Send `range` ({line1, line2}, or nil for the cursor line) to the agent.
+function M.ask(prompt, range)
+  return session.ask(prompt, range)
 end
 
 -- internal, for tests
