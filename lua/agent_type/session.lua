@@ -1544,6 +1544,17 @@ local function define_highlights()
   api.nvim_set_hl(0, "AgentTypeSignPending", { default = true, fg = "#e0af68", ctermfg = 3 })
 end
 
+-- The MCP wiring this session owns, persisted in the session dir so a
+-- session that crashed before its stop hands its cleanup to the next start.
+local function save_mcp_record()
+  local path = S.dir .. "/mcp.json"
+  if S.mcp then
+    util.write_json(path, S.mcp)
+  else
+    util.unlink(path)
+  end
+end
+
 function M.start(opts)
   opts = opts or {}
   if S.active then
@@ -1610,6 +1621,18 @@ function M.start(opts)
   S.interrupted = false
   S.traffic = {}
   S.drip = nil
+  -- reentrant: wiring a crashed session left behind is ours to remove now
+  local record = util.read_json(dir .. "/mcp.json")
+  if
+    type(record) == "table"
+    and type(record.root) == "string"
+    and (record.harness == "claude" or record.harness == "opencode" or record.harness == "all")
+  then
+    S.mcp = { root = record.root, harness = record.harness }
+  else
+    S.mcp = nil
+    util.unlink(dir .. "/mcp.json")
+  end
   rotate_nonce()
   util.write_file(dir .. "/notifications.jsonl", "")
   write_requests()
@@ -1701,6 +1724,42 @@ function M.start(opts)
   return true
 end
 
+-- Remove the MCP entries :AgentTypeMcp wired. Never throws: a stop must
+-- run to the end even when the CLI is gone or fails.
+local function unwire_mcp(mcp)
+  local cli = util.plugin_root() .. "/bin/atm"
+  local ok, out =
+    pcall(vim.fn.system, { cli, "uninstall-mcp", "--root", mcp.root, "--harness", mcp.harness })
+  if not ok or vim.v.shell_error ~= 0 then
+    vim.notify(
+      "agent_type: uninstall-mcp failed in " .. mcp.root .. ": " .. vim.trim(tostring(out)),
+      vim.log.levels.WARN
+    )
+  end
+end
+
+-- Is the agent-type server already wired for `harness` in `root`? Such
+-- wiring was not made by this session, so the session must not remove it.
+local function mcp_wired(root, harness)
+  local function has_server(path, ...)
+    if not uv.fs_stat(path) then
+      return false
+    end
+    local node = util.read_json(path)
+    for _, key in ipairs({ ... }) do
+      if type(node) ~= "table" then
+        return false
+      end
+      node = node[key]
+    end
+    return type(node) == "table" and node["agent-type"] ~= nil
+  end
+  if harness == "claude" then
+    return has_server(root .. "/.mcp.json", "mcpServers")
+  end
+  return has_server(root .. "/.opencode/opencode.json", "mcp", "servers")
+end
+
 function M.stop(reason, opts)
   if not S.active then
     return
@@ -1756,13 +1815,9 @@ function M.stop(reason, opts)
   end
   -- the MCP lives as long as the session: unwire what :AgentTypeMcp wired
   if S.mcp then
-    local cli = util.plugin_root() .. "/bin/atm"
-    local out =
-      vim.fn.system({ cli, "uninstall-mcp", "--root", S.mcp.root, "--harness", S.mcp.harness })
-    if vim.v.shell_error ~= 0 then
-      vim.notify("agent_type: uninstall-mcp failed: " .. vim.trim(out), vim.log.levels.WARN)
-    end
+    unwire_mcp(S.mcp)
     S.mcp = nil
+    save_mcp_record()
   end
   local dir = S.dir
   S.active = false
@@ -1829,6 +1884,8 @@ function M.mcp(arg)
     return false
   end
   local root = vim.g.agent_type_mcp_root or util.project_root(uv.cwd() or ".")
+  -- absolute: the stop-time uninstall must hit the same dir after a :cd
+  root = vim.fn.fnamemodify(root, ":p"):gsub("(.)/$", "%1")
   local which = nil
   if arg == "claude" or arg == "opencode" or arg == "all" then
     which = arg
@@ -1859,20 +1916,39 @@ function M.mcp(arg)
   end
   -- the CLI of THIS plugin: it knows how to merge without clobbering
   local cli = util.plugin_root() .. "/bin/atm"
+  -- wiring that was there before (a shell `atm install-mcp`, or one the
+  -- user wrote) is not this session's to remove on stop; a crashed
+  -- session's wiring was adopted at start (S.mcp) and stays owned
+  local owned = {}
+  for _, h in ipairs(which == "all" and { "claude", "opencode" } or { which }) do
+    owned[h] = not mcp_wired(root, h)
+  end
+  if S.mcp and S.mcp.root == root then
+    -- an earlier registration in this root stays owned
+    for _, h in ipairs(S.mcp.harness == "all" and { "claude", "opencode" } or { S.mcp.harness }) do
+      owned[h] = true
+    end
+  end
   local out = vim.fn.system({ cli, "install-mcp", "--root", root, "--harness", which })
   if vim.v.shell_error ~= 0 then
     vim.notify("agent_type: install-mcp failed: " .. vim.trim(out), vim.log.levels.ERROR)
     return false
   end
-  -- remember it, widening an earlier registration in the same root
-  if S.mcp and S.mcp.root == root and S.mcp.harness ~= which then
-    which = "all"
-  elseif S.mcp and S.mcp.root ~= root then
-    vim.fn.system({ cli, "uninstall-mcp", "--root", S.mcp.root, "--harness", S.mcp.harness })
+  if S.mcp and S.mcp.root ~= root then
+    unwire_mcp(S.mcp)
   end
-  S.mcp = { root = root, harness = which }
+  local remove = (owned.claude and owned.opencode) and "all"
+    or (owned.claude and "claude")
+    or (owned.opencode and "opencode")
+    or nil
+  S.mcp = remove and { root = root, harness = remove } or nil
+  save_mcp_record()
   vim.notify(
-    "agent_type: mcp registered (" .. which .. ") in " .. root .. " until the session stops"
+    "agent_type: mcp registered ("
+      .. which
+      .. ") in "
+      .. root
+      .. (remove and " until the session stops" or " (it was there before: kept on stop)")
   )
   return true
 end

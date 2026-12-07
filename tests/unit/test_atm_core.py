@@ -548,6 +548,18 @@ class TestUninstallMcp(unittest.TestCase):
         with self.assertRaises(core.AtmError):
             core.uninstall_mcp(self.root, harness="vscode")
 
+    def test_odd_shapes_and_unreadable_files_do_not_stop_the_rest(self) -> None:
+        core.install_mcp(self.root, self.binary, harness="opencode")
+        (self.root / ".mcp.json").write_text("{not json", encoding="utf-8")
+        (self.root / ".claude").mkdir()
+        (self.root / ".claude" / "settings.json").write_text(
+            json.dumps({"permissions": "ask"}), encoding="utf-8"
+        )
+        with self.assertRaises(core.AtmError) as ctx:
+            core.uninstall_mcp(self.root)
+        self.assertIn(".mcp.json", str(ctx.exception))
+        self.assertFalse((self.root / ".opencode").exists())
+
 
 class TestFeed(EnvIsolatedTestCase):
     def test_requests_reads_open_ones_by_default(self) -> None:

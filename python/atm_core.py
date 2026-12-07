@@ -39,7 +39,10 @@ import secrets
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 log = logging.getLogger("atm")
 
@@ -399,9 +402,9 @@ def _read_json_object(path: Path) -> dict[str, Any]:
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise AtmError(f"cannot read {path}: {exc} — add the server by hand instead") from exc
+        raise AtmError(f"cannot read {path}: {exc} — edit it by hand instead") from exc
     if not isinstance(obj, dict):
-        raise AtmError(f"{path} does not hold a JSON object; add the server by hand instead")
+        raise AtmError(f"{path} does not hold a JSON object; edit it by hand instead")
     return obj
 
 
@@ -495,47 +498,83 @@ def _save_or_remove(path: Path, obj: dict[str, Any]) -> None:
         parent.rmdir()
 
 
+def _dig(obj: object, *keys: str) -> object:
+    """Follow `keys` through nested dicts; None when any step is not a dict."""
+    for key in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+def _drop_server(path: Path, *keys: str) -> bool:
+    """Remove the agent-type server under `keys` in `path`; True when removed."""
+    obj = _read_json_object(path)
+    servers = _dig(obj, *keys)
+    if not (isinstance(servers, dict) and SERVER_NAME in servers):
+        return False
+    del servers[SERVER_NAME]
+    _prune_empty(obj, *keys)
+    _save_or_remove(path, obj)
+    return True
+
+
+def _drop_rule(path: Path) -> bool:
+    """Remove the agent-type allowlist rule from `path`; True when removed."""
+    obj = _read_json_object(path)
+    allow = _dig(obj, "permissions", "allow")
+    rule = f"mcp__{SERVER_NAME}"
+    if not (isinstance(allow, list) and rule in allow):
+        return False
+    allow[:] = [r for r in allow if r != rule]
+    _prune_empty(obj, "permissions", "allow")
+    _save_or_remove(path, obj)
+    return True
+
+
+def _attempt(step: Callable[[], bool], rel: str, changed: list[str], errors: list[str]) -> None:
+    """Run one removal step, recording a change or the error instead of raising."""
+    try:
+        if step():
+            changed.append(rel)
+    except (AtmError, OSError) as exc:
+        errors.append(f"{rel}: {exc}")
+
+
 def uninstall_mcp(root: Path, harness: str = "all") -> dict[str, Any]:
     """Undo install_mcp: remove the `agent-type` entries from the project `root`.
 
     Only what install_mcp adds is removed — the server entry and the tool
     allowlist rule; unrelated servers and settings stay. A file left holding
     nothing (and a .claude/.opencode dir left empty) is deleted. Files that do
-    not exist or hold no entry are skipped, so this is idempotent.
+    not exist or hold no entry are skipped, so this is idempotent. A file that
+    cannot be read does not stop the others from being cleaned; the error is
+    raised once every file was tried.
     """
     if harness not in ("claude", "opencode", "all"):
         raise AtmError(f"unknown harness {harness!r}: claude, opencode or all")
     root = Path(root)
     changed: list[str] = []
+    errors: list[str] = []
 
     if harness in ("claude", "all"):
-        mcp_path = root / ".mcp.json"
-        mcp_json = _read_json_object(mcp_path)
-        servers = mcp_json.get("mcpServers")
-        if isinstance(servers, dict) and SERVER_NAME in servers:
-            del servers[SERVER_NAME]
-            _prune_empty(mcp_json, "mcpServers")
-            _save_or_remove(mcp_path, mcp_json)
-            changed.append(".mcp.json")
-
-        settings_path = root / ".claude" / "settings.json"
-        settings = _read_json_object(settings_path)
-        allow = settings.get("permissions", {}).get("allow")
-        rule = f"mcp__{SERVER_NAME}"
-        if isinstance(allow, list) and rule in allow:
-            allow[:] = [r for r in allow if r != rule]
-            _prune_empty(settings, "permissions", "allow")
-            _save_or_remove(settings_path, settings)
-            changed.append(".claude/settings.json")
-
+        _attempt(
+            lambda: _drop_server(root / ".mcp.json", "mcpServers"), ".mcp.json", changed, errors
+        )
+        _attempt(
+            lambda: _drop_rule(root / ".claude" / "settings.json"),
+            ".claude/settings.json",
+            changed,
+            errors,
+        )
     if harness in ("opencode", "all"):
-        oc_path = root / ".opencode" / "opencode.json"
-        oc_json = _read_json_object(oc_path)
-        oc_servers = oc_json.get("mcp", {}).get("servers")
-        if isinstance(oc_servers, dict) and SERVER_NAME in oc_servers:
-            del oc_servers[SERVER_NAME]
-            _prune_empty(oc_json, "mcp", "servers")
-            _save_or_remove(oc_path, oc_json)
-            changed.append(".opencode/opencode.json")
+        _attempt(
+            lambda: _drop_server(root / ".opencode" / "opencode.json", "mcp", "servers"),
+            ".opencode/opencode.json",
+            changed,
+            errors,
+        )
 
+    if errors:
+        raise AtmError("could not remove the agent-type entry from " + "; ".join(errors))
     return {"root": str(root), "harness": harness, "files": changed}

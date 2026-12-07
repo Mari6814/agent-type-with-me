@@ -90,7 +90,10 @@ Idempotent; unrelated config is preserved. The MCP registered by
 `:AgentTypeMcp` lives as long as the session: `:AgentTypeStop` (or quitting
 nvim) removes exactly those entries again — unrelated servers and settings
 stay, and a file or `.claude`/`.opencode` dir left empty is deleted. From a
-shell, `atm uninstall-mcp` does the same. The written files hold absolute
+shell, `atm uninstall-mcp` does the same. Wiring that was there before
+(a shell `atm install-mcp`, or hand-written) is kept. Starting is reentrant:
+if nvim crashed before its stop, the next session in that project takes over
+the leftover wiring and removes it when it stops. The written files hold absolute
 paths for this machine, so they are gitignored.
 
 ## Using it

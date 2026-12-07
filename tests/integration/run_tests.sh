@@ -788,6 +788,28 @@ EOF
     "$([ -f "$STATE/mcp-none/.mcp.json" ] || [ -f "$STATE/mcp-none/.opencode/opencode.json" ] && echo yes || echo no)"
   stop_nvim atm-t20d
 
+  # (e) reentrant: a crashed session's wiring is removed by the next session's stop
+  start_nvim atm-t20e demo/README.md -c 'AgentType' || return 1
+  remote atm-t20e ':lua vim.g.agent_type_mcp_root = "/state/mcp-crash"<CR>'
+  remote atm-t20e ':AgentTypeMcp claude<CR>'
+  wait_for "crash: claude config written" 100 test -f "$STATE/mcp-crash/.mcp.json"
+  docker rm -f atm-t20e >/dev/null 2>&1 || true # crash: no VimLeavePre, no cleanup
+  wait "$NVIM_JOB" 2>/dev/null || true
+  NVIM_JOB=""
+  assert_eq "crash left the wiring behind" "yes" \
+    "$([ -f "$STATE/mcp-crash/.mcp.json" ] && echo yes || echo no)"
+  rm -f "$STATE/nvim.sock"
+  ALL_CONTAINERS+=("atm-t20e2")
+  ATM_CONTAINER=atm-t20e2 "$REPO/sandbox/nvim-docker" nvim --headless demo/README.md \
+    --listen "$SOCK" -c 'AgentType' >/dev/null 2>&1 &
+  NVIM_JOB=$!
+  wait_for "restarted nvim up" 150 test -S "$STATE/nvim.sock"
+  sleep 1
+  remote atm-t20e2 ':AgentTypeStop<CR>'
+  wait_for "restarted session's stop removed the crashed wiring" 100 \
+    test ! -e "$STATE/mcp-crash/.mcp.json"
+  stop_nvim atm-t20e2
+
   # (f) :AgentTypeAsk starts the session when none is running
   rm -rf "$STATE"
   mkdir -p "$STATE"
