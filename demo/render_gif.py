@@ -2,10 +2,10 @@
 """Render tmux pane captures into an animated GIF for the README showcase.
 
 Each frame file is a plain-text capture of the real nvim TUI plus one
-trailing "@@CURSOR line col" marker recorded from the live session state.
+trailing "@@CURSOR line col" marker recorded from the pane's cursor.
 Consecutive identical frames are collapsed (their durations merge). The
 renderer adds what plain captures cannot carry: a terminal-style cursor
-block, the background tints of the agent's declared region and of the
+block, the background tints of the text the agent is typing and of the
 human's not-yet-processed changes, and color-coded agent annotations.
 """
 
@@ -42,7 +42,7 @@ FONT_PATHS = [
 ]
 
 NUM_PREFIX = re.compile(r"^ *\d+ ")
-REGION_LABEL = re.compile(r"@agent section (\d+)-(\d+)")
+REGION_LABEL = re.compile(r"@agent typing (\d+)-(\d+)")
 
 
 def load_font() -> ImageFont.FreeTypeFont:

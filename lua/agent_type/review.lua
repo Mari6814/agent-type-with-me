@@ -39,12 +39,11 @@ function M.open(pending, decide)
   on_decide = decide
   buf = api.nvim_create_buf(false, true)
   local lines = {
-    "agent-type: confirm edit #" .. pending.seq,
-    "op:     " .. pending.op,
+    "agent-type: confirm " .. pending.op .. " #" .. pending.seq,
     "where:  " .. pending.where,
-    "text:   " .. pending.preview,
+    "edit:   " .. pending.preview,
     "",
-    "  [y] accept   [n] reject   [a] accept all (auto mode)   [q/Esc] stop",
+    "  [y] accept   [n] reject   [a] accept all (auto)   [q] stop session",
   }
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   api.nvim_set_option_value("modifiable", false, { buf = buf })
@@ -52,12 +51,18 @@ function M.open(pending, decide)
   local width = 68
   local columns = api.nvim_get_option_value("columns", {})
   local rows = api.nvim_get_option_value("lines", {})
+  width = math.min(width, columns - 4)
+  -- long edits wrap: grow the window so every line stays visible
+  local height = 0
+  for _, line in ipairs(lines) do
+    height = height + math.max(1, math.ceil(vim.fn.strdisplaywidth(line) / math.max(1, width - 2)))
+  end
   win = api.nvim_open_win(buf, true, {
     relative = "editor",
     anchor = "NW",
-    width = math.min(width, columns - 4),
-    height = #lines,
-    col = math.max(0, math.floor((columns - math.min(width, columns - 4)) / 2)),
+    width = width,
+    height = math.min(height, rows - 4),
+    col = math.max(0, math.floor((columns - width) / 2)),
     row = math.max(0, math.floor(rows / 2) - 4),
     style = "minimal",
     border = "rounded",

@@ -3,7 +3,7 @@
 #
 # The nvim side runs in the docker sandbox; the agent side (atm CLI, fake
 # agent) runs on the host and shares the session dir through the mount that
-# bin/nvim-docker sets up ($ATM_DIR <-> /state).
+# sandbox/nvim-docker sets up ($ATM_DIR <-> /state).
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 STATE="$REPO/tmp/state"
@@ -55,7 +55,7 @@ start_nvim() { # $1=container, $2=file, rest: extra nvim args
   rm -rf "$STATE"
   mkdir -p "$STATE"
   ALL_CONTAINERS+=("$name")
-  ATM_CONTAINER="$name" "$REPO/bin/nvim-docker" nvim --headless "$file" \
+  ATM_CONTAINER="$name" "$REPO/sandbox/nvim-docker" nvim --headless "$file" \
     --listen "$SOCK" "$@" >/dev/null 2>&1 &
   NVIM_JOB=$!
   local i

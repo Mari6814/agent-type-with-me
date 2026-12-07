@@ -5,8 +5,8 @@ This buffer is what the human and the agent edit together, live.
 ## Notes
 
 - The agent types word by word, or submits small diffs.
-- The human can interrupt at any time; the agent's next op then fails
-  with `stale_nonce` and must re-read the buffer.
+- Type inside the text the agent is writing and that write is undone;
+  the agent re-reads the buffer and writes again.
 
 ## Scratchpad
 

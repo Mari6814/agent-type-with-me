@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end integration tests: real nvim in the docker sandbox on one side,
-# the real agent tooling on the other. The agent is faked deterministically
-# (tests/integration/fake_agent.py) through the exact tool calls a real agent
-# window would make (bin/atm / bin/atm-mcp / python.atm_core).
+# the real agent CLI (bin/atm) on the other. The agent's calls are made
+# directly, exactly as an agent window would make them.
 #
 # Run from anywhere:  tests/integration/run_tests.sh
 set -uo pipefail
@@ -17,12 +16,37 @@ rm -rf "$ART"
 mkdir -p "$ART"
 trap cleanup_containers EXIT
 
+# field of a JSON document on stdin, by dotted path ("cursor.line", "region")
+jf() {
+  python3 -c '
+import json, sys
+cur = json.load(sys.stdin)
+for part in sys.argv[1].split("."):
+    cur = cur.get(part) if isinstance(cur, dict) else None
+print(json.dumps(cur) if isinstance(cur, (dict, list)) else cur)
+' "$1"
+}
+
+buffer() { atm cat README.md; } # the shared demo buffer, exact text
+line() { buffer | sed -n "$1p"; }
+now_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'; }
+saved_buffer() { # $1=container: what the human would have on disk after :w
+  remote "$1" ':w! /state/saved.txt<CR>'
+  sleep 0.4
+  cat "$STATE/saved.txt"
+}
+
 # ---------------------------------------------------------------- iso layout
 t_iso() {
   say "nvim file placement: XDG defaults, one-time config in temp"
   ALL_CONTAINERS+=("atm-iso")
-  ATM_CONTAINER=atm-iso "$REPO/bin/nvim-docker" nvim --headless \
-    -c 'lua print("CFG=" .. vim.fn.stdpath("config")); print("DATA=" .. vim.fn.stdpath("data")); print("STATE=" .. vim.fn.stdpath("state")); print("CACHE=" .. vim.fn.stdpath("cache")); print("SHA=" .. vim.fn.sha256("/workspace"):sub(1, 12))' \
+  ATM_CONTAINER=atm-iso "$REPO/sandbox/nvim-docker" nvim --headless \
+    -c 'lua print("CFG=" .. vim.fn.stdpath("config")); print("DATA=" .. vim.fn.stdpath("data")); print("STATE=" .. vim.fn.stdpath("state")); print("CACHE=" .. vim.fn.stdpath("cache"))' \
+    -c 'lua print("ROOT=" .. require("agent_type").root)' \
+    -c 'lua print("CLI=" .. tostring(vim.fn.filereadable(require("agent_type").root .. "/bin/atm")))' \
+    -c 'lua print("KEY=" .. require("agent_type.util").session_key(require("agent_type.util").project_root("/workspace/sub/dir")))' \
+    -c 'lua print("RTP=" .. tostring(vim.o.rtp:find("/workspace", 1, true) ~= nil and not vim.o.rtp:find("nvim%-plugin", 1, false)))' \
+    -c 'lua print("BUFFERS=" .. #vim.api.nvim_list_bufs())' \
     -c 'qa!' >"$ART/iso.out" 2>&1
   local out
   out="$(cat "$ART/iso.out")"
@@ -30,575 +54,516 @@ t_iso() {
   assert_contains "data at XDG default in container home" "DATA=/tmp/atm-home/.local/share/nvim" "$out"
   assert_contains "state at XDG default in container home" "STATE=/tmp/atm-home/.local/state/nvim" "$out"
   assert_contains "cache at XDG default in container home" "CACHE=/tmp/atm-home/.cache/nvim" "$out"
-  local py_sha lua_sha
-  py_sha="$(python3 -c "import hashlib; print(hashlib.sha256(b'/workspace').hexdigest()[:12])")"
-  lua_sha="$(sed -n 's/^SHA=//p' "$ART/iso.out")"
-  assert_eq "sha256 key parity lua vs python (linux/mac same formula)" "$py_sha" "$lua_sha"
+  assert_contains "the plugin is loaded from the repo root" "ROOT=/workspace" "$out"
+  assert_contains "the agent CLI sits next to the plugin" "CLI=1" "$out"
+  assert_contains "runtimepath holds the repo root, no nested plugin dir" "RTP=true" "$out"
+  assert_eq "the launcher does not open a stray second file" "1" \
+    "$(tr -d '\r' <"$ART/iso.out" | sed -n 's/^BUFFERS=//p')"
+  local py_key lua_key
+  py_key="$(python3 -c '
+import hashlib, pathlib, sys
+sys.path.insert(0, "python")
+import atm_core as core
+print(core.session_key(pathlib.Path("/workspace")))
+')"
+  lua_key="$(tr -d '\r' <"$ART/iso.out" | sed -n 's/^KEY=//p')"
+  assert_eq "session key parity lua vs python (git root, sanitized name + sha8)" "$py_key" "$lua_key"
   assert_not_contains "no stray config in the repo" "CFG=/workspace" "$out"
 }
 
 # ------------------------------------------------------------------- session
-t_start_auto() {
+t_start() {
   start_nvim atm-t2 demo/README.md -c 'AgentTypeStart auto' || return 1
   assert_eq "mode is auto" "auto" "$(atm status --json | jget mode)"
   assert_eq "revision starts at 0" "0" "$(atm status --json | jget revision)"
-  assert_eq "lines counted" "13" "$(atm status --json | jget lines)"
-  if cmp -s <(atm cat) demo/README.md; then
-    pass "atm cat equals the file content"
+  assert_eq "the open buffer is shared" "[1] /workspace/demo/README.md" "$(atm buffers)"
+  if [ "$(buffer)" = "$(cat demo/README.md)" ]; then
+    pass "atm cat is the exact buffer text (no file access)"
   else
     fail_test "atm cat differs from the file on disk"
   fi
   assert_contains "session_start notification" '"kind": "session_start"' "$(atm notifications)"
-  assert_contains "session_start in audit log" "session_start" "$(cat "$STATE/events.log")"
-  # the agent briefing: nvim tells the agent where to look and how to call it
   assert_eq "agent briefing written" "yes" "$([ -f "$STATE/AGENT.md" ] && echo yes || echo no)"
-  assert_contains "briefing points at the repo CLI" "$REPO/bin/atm status" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing names the host CLI" "$REPO/bin/atm" "$(cat "$STATE/AGENT.md")"
   assert_contains "briefing names the session dir" "$STATE" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing explains watch" "watch" "$(cat "$STATE/AGENT.md")"
+  assert_not_contains "briefing never talks about nonces" "nonce" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing teaches push" "push --expect" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing explains agent: lines" "agent:" "$(cat "$STATE/AGENT.md")"
   stop_nvim atm-t2
 }
 
-# --------------------------------------------------------- word-by-word live
-t_type_words() {
+# ------------------------------------------------------------- text-anchored
+t_push() {
   start_nvim atm-t3 demo/README.md -c 'AgentTypeStart auto' || return 1
-  # the agent moves to the end of line 13, then types word by word
-  python3 tests/integration/fake_agent.py \
-    --sentence " The agent is typing live." \
-    --goto-line 13 --delay-ms 150 --out "$ART/t3.jsonl" >"$ART/t3.out" 2>&1 &
-  local fake=$!
-  # LIVE proof: the words show up in the buffer while the agent is still typing
-  wait_for "first words visible in the live buffer" 100 bash -c \
-    'bin/atm cat | grep -q " The agent"'
-  wait "$fake"
-  assert_eq "fake agent exit code" "0" "$?"
-  assert_contains "every word applied, nonces distinct" '"distinct_nonces": true' "$(cat "$ART/t3.out")"
-  assert_contains "sentence landed in buffer" \
-    "Hello from the human. The agent is typing live." "$(atm cat)"
-  assert_eq "revision == number of inserts (move is free)" "6" "$(atm status --json | jget revision)"
-  assert_eq "caret advanced past the sentence" "13,47" \
-    "$(atm status --json | jget caret | tr -d '[] ')"
-  assert_eq "audit log: one move" "1" "$(grep -c $'\tmove\t' "$STATE/events.log")"
-  assert_eq "audit log: six inserts" "6" "$(grep -c $'\tinsert\t' "$STATE/events.log")"
+  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t3a.json" 2>&1
+  assert_eq "push replaced the quoted text" "0" "$?"
+  assert_eq "revision bumped once" "1" "$(atm status --json | jget revision)"
+  assert_contains "new text in the buffer" "Hello from the agent." "$(buffer)"
+  assert_not_contains "old text gone" "Hello from the human." "$(buffer)"
+  assert_eq "response names the buffer" "README.md" "$(jf buffer.bufname <"$ART/t3a.json")"
+  assert_eq "agent caret sits behind the typed text" "1,21" \
+    "$(atm status --json | python3 -c 'import json,sys; c=json.load(sys.stdin)["caret"]; print(c["buf"], c["col"], sep=",")')"
+
+  atm type " More words." >"$ART/t3b.json" 2>&1
+  assert_eq "type continues where the push ended" "0" "$?"
+  assert_contains "typed words follow the pushed text" "Hello from the agent. More words." "$(buffer)"
+
+  # a push with empty text removes text (an answered agent: line)
+  atm push --expect $'- The agent types word by word, or submits small diffs.\n' --text "" \
+    >"$ART/t3c.json" 2>&1
+  assert_eq "empty text deletes the quoted text" "0" "$?"
+  assert_not_contains "deleted line is gone" "submits small diffs" "$(buffer)"
+  assert_eq "three writes, three revisions" "3" "$(atm status --json | jget revision)"
+  assert_contains "audit log lists the writes" $'\tpush\t' "$(cat "$STATE/events.log")"
+  assert_contains "audit log lists the typing" $'\ttype\t' "$(cat "$STATE/events.log")"
   stop_nvim atm-t3
 }
 
-# --------------------------------------------------------- stale nonce fails
-t_stale_nonce() {
+t_stale() {
   start_nvim atm-t4 demo/README.md -c 'AgentTypeStart auto' || return 1
-  local old_nonce
-  old_nonce="$(atm status --json | jget nonce)"
-  # a content op rotates the nonce (move would not: it changes no content)
-  atm submit insert --text "first " >/dev/null
-  assert_eq "content op applied" "0" "$?"
-  assert_eq "revision bumped by the content op" "1" "$(atm status --json | jget revision)"
-  local out
-  out="$(atm submit insert --text "stale " --nonce "$old_nonce" 2>&1)"
-  assert_eq "submit with the OLD nonce is a failed tool call" "1" "$?"
-  assert_contains "error names the reason" "stale_nonce" "$out"
-  assert_eq "revision untouched by the rejected op" "1" "$(atm status --json | jget revision)"
-  assert_not_contains "rejected text NOT in buffer" "stale " "$(atm cat)"
+  atm push --expect "Hello from the world." --text "x" >"$ART/t4a.out" 2>&1
+  assert_eq "text that is not in the buffer is refused" "1" "$?"
+  assert_contains "refusal names stale_text" "stale_text" "$(cat "$ART/t4a.out")"
+  atm push --expect "the" --text "x" >"$ART/t4b.out" 2>&1
+  assert_eq "ambiguous text is refused" "1" "$?"
+  assert_contains "refusal names ambiguous_text and the count" "ambiguous_text" "$(cat "$ART/t4b.out")"
+  assert_contains "refusal counts the occurrences" "appears" "$(cat "$ART/t4b.out")"
+  atm push --expect "Hello from the human." --text "x" --request 99 >"$ART/t4c.out" 2>&1
+  assert_eq "unknown request is refused" "1" "$?"
+  assert_contains "refusal names no_such_request" "no_such_request" "$(cat "$ART/t4c.out")"
+  atm push --expect "" --text "x" >"$ART/t4d.out" 2>&1
+  assert_eq "empty expect is refused" "1" "$?"
+  assert_contains "refusal names bad_arg_expect" "bad_arg_expect" "$(cat "$ART/t4d.out")"
+  assert_eq "buffer untouched by refused pushes" "$(cat demo/README.md)" "$(buffer)"
+  assert_eq "revision untouched by refused pushes" "0" "$(atm status --json | jget revision)"
   stop_nvim atm-t4
 }
 
-# ---------------------------------------------- human interrupts the agent
+# ------------------------------------------------ interruption by content
 t_interrupt() {
-  start_nvim atm-t5 demo/README.md -c 'AgentTypeStart auto' || return 1
-  # the agent declares the section it is about to stream into
-  atm submit region --line 13 --count 1 --text "agent stream" >/dev/null
-  rm -f "$STATE/human_signal" "$STATE/agent_paused"
-  # the agent reads state, then pauses (word 2); the human edits THE AGENT'S
-  # ACTIVE LINE during the pause, so the agent's prepared submit MUST fail
-  python3 tests/integration/fake_agent.py \
-    --sentence "Agent words flow here." \
-    --goto-line 13 --delay-ms 120 \
-    --pause-before-word 2 --wait-file "$STATE/human_signal" \
-    --pause-marker "$STATE/agent_paused" \
-    --out "$ART/t5.jsonl" >"$ART/t5.out" 2>&1 &
-  local fake=$!
-  wait_for "agent typed the first word" 100 grep -q $'\tinsert\t' "$STATE/events.log"
-  # wait until the agent is parked on a PRE-EDIT snapshot of the state
-  wait_for "agent paused holding pre-edit state" 100 test -f "$STATE/agent_paused"
-  # the human types INTO the line the agent is working in (line 13)
+  start_nvim atm-t5 demo/README.md \
+    -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
+    -c 'AgentTypeStart auto' || return 1
+
+  # (a) the human types INSIDE the text the agent is writing
+  atm push --expect "Hello from the human." --text "The agent is typing a long replacement." \
+    --timeout 30 >"$ART/t5a.out" 2>&1 &
+  local sub=$!
+  wait_for "agent text visible while it is still typing" 100 bash -c \
+    'bin/atm cat README.md | grep -q "agent is typing a"'
   remote atm-t5 ':13<CR>'
-  remote atm-t5 'A'
-  remote atm-t5 ' [human: keep the tone]'
+  remote atm-t5 '0'
+  remote atm-t5 'f '
+  remote atm-t5 'iX '
   remote atm-t5 '<Esc>'
-  wait_for "human edit landed in the agent's line" 100 bash -c \
-    'bin/atm cat | grep -q "keep the tone"'
-  assert_eq "interruption flag set in live state" "True" "$(atm status --json | jget interrupted)"
-  assert_contains "interruption recorded in the audit log" $'interrupt\t' "$(cat "$STATE/events.log")"
-  touch "$STATE/human_signal"
-  wait "$fake"
-  assert_eq "agent recovered and finished" "0" "$?"
-  assert_contains "the interruption was reported" '"interrupted": true' "$(cat "$ART/t5.jsonl")"
-  assert_contains "interruption reason is stale_nonce" "stale_nonce" "$(cat "$ART/t5.jsonl")"
-  assert_contains "agent re-read state and retried" '"retried": true' "$(cat "$ART/t5.jsonl")"
-  assert_contains "agent text landed in its line" "Hello from the human.Agent words flow here." "$(atm cat)"
-  assert_contains "human note coexists in the same line" "keep the tone" "$(atm cat)"
-  assert_eq "interruption cleared after recovery" "False" "$(atm status --json | jget interrupted)"
-  # an interruption cancels the in-flight write but never reverts the section
-  assert_eq "interruption did not revert the section" "True" "$(atm status --json | jget restorable)"
-  assert_eq "region still declared after interruption" "[13,13]" \
-    "$(atm status --json | jget region | tr -d ' ')"
-  assert_contains "human edit is in the audit log" "human_edit" "$(cat "$STATE/events.log")"
+  wait "$sub"
+  assert_eq "mid-write interruption fails the tool call" "1" "$?"
+  assert_contains "failure names the interruption" "interrupted_by_human" "$(cat "$ART/t5a.out")"
+  assert_contains "failure says the write was undone" "undone" "$(cat "$ART/t5a.out")"
+  assert_contains "the replaced text is back" "Hello from the human." "$(line 13)"
+  assert_not_contains "agent text removed" "agent is typing" "$(line 13)"
+  assert_contains "the human's keystrokes stay" "X " "$(line 13)"
+  assert_eq "the interrupted marker is shown" "True" "$(atm status --json | jget interrupted)"
+  assert_contains "interruption recorded in the audit log" $'\tinterrupt\t' "$(cat "$STATE/events.log")"
+
+  # (b) typing BEFORE the agent's text (same line) does not interrupt it
+  atm push --expect "submits small diffs." --text "applies paragraph-sized replacements." \
+    --timeout 30 >"$ART/t5b.out" 2>&1 &
+  sub=$!
+  wait_for "second write visible" 100 bash -c 'bin/atm cat README.md | grep -q "applies paragraph"'
+  remote atm-t5 ':7<CR>'
+  remote atm-t5 '0'
+  remote atm-t5 'iNOTE '
+  remote atm-t5 '<Esc>'
+  wait "$sub"
+  assert_eq "typing before the agent's text does not interrupt" "0" "$?"
+  assert_contains "agent text landed" "applies paragraph-sized replacements." "$(line 7)"
+  assert_contains "human text before it survived" "NOTE - The agent types word by word, or" "$(line 7)"
+  assert_eq "interrupted marker cleared by the next write" "False" \
+    "$(atm status --json | jget interrupted)"
+  assert_contains "resume recorded in the audit log" $'\tresume\t' "$(cat "$STATE/events.log")"
+
   # buffered notifications: a burst of keystrokes => ONE human_edit notice
-  # (nvim debounces the feed; give the 400ms flush time to land)
   wait_for "human_edit notification flushed" 100 sh -c \
     'bin/atm notifications | grep -q "\"kind\": \"human_edit\""'
-  assert_eq "typing burst coalesced into one notification" "1" \
-    "$(atm notifications | grep -c '"kind": "human_edit"')"
-  local watched
-  watched="$(atm watch --after 1 --timeout 5)"
-  assert_contains "atm watch surfaces the human edit" '"kind": "human_edit"' "$watched"
+  assert_contains "human edit is in the audit log" "human_edit" "$(cat "$STATE/events.log")"
   stop_nvim atm-t5
 }
 
-# ------------------------------------------- edits elsewhere do NOT interrupt
-t_soft_edit() {
-  start_nvim atm-t14 demo/README.md -c 'AgentTypeStart auto' || return 1
-  # the agent claims lines 10-12 as its region, with its caret parked outside
-  atm submit region --line 10 --count 3 --text "working the notes" >/dev/null
-  atm submit move --line 13 --col 21 >/dev/null
-  local nonce
-  nonce="$(atm status --json | jget nonce)"
+# ---------------------------------------------- talking by typing in a buffer
+t_comment() {
+  start_nvim atm-t6 demo/README.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t6 ':1<CR>'
+  remote atm-t6 'o'
+  remote atm-t6 '# agent: what is this file about?'
+  remote atm-t6 '<Esc>'
+  wait_for "an agent: line becomes a request" 100 bash -c \
+    'bin/atm requests | grep -q "what is this file"'
+  local req
+  req="$(atm requests | head -1)"
+  assert_eq "request source is comment" "comment" "$(printf '%s' "$req" | jf source)"
+  assert_eq "request carries the prompt" "what is this file about?" "$(printf '%s' "$req" | jf prompt)"
+  assert_eq "request carries the comment line" "# agent: what is this file about?" \
+    "$(printf '%s' "$req" | jf comment.text)"
+  assert_eq "request carries the cursor line" "2" "$(printf '%s' "$req" | jf cursor.line)"
+  assert_eq "no mark, so no region" "None" "$(printf '%s' "$req" | jf region)"
+  assert_contains "request carries the buffer" "README.md" "$req"
+  assert_contains "request announced in the feed" '"kind": "human_request"' "$(atm notifications)"
 
-  # OUTSIDE the claimed region: no interruption, prepared ops still apply
-  remote atm-t14 'Gohuman edits elsewhere<Esc>'
-  wait_for "human edit landed outside the region" 100 bash -c \
-    'bin/atm cat | grep -q "human edits elsewhere"'
-  assert_eq "no interruption outside the claimed region" "False" \
-    "$(atm status --json | jget interrupted)"
-  atm submit insert --text "still " --nonce "$nonce" >"$ART/t14.out" 2>&1
-  assert_eq "pre-edited submit still applies" "0" "$?"
-  wait_for "human_edit notification flushed" 100 sh -c \
-    'bin/atm notifications | grep -q "\"kind\": \"human_edit\""'
-  assert_contains "human notified anyway" '"kind": "human_edit"' "$(atm notifications)"
-  assert_eq "interruption flag still clear" "False" "$(atm status --json | jget interrupted)"
+  # an ordinary line is not a message
+  remote atm-t6 ':2<CR>'
+  remote atm-t6 'o'
+  remote atm-t6 'just a note, not for the agent'
+  remote atm-t6 '<Esc>'
+  sleep 1
+  assert_eq "ordinary lines create no request" "1" "$(atm requests | grep -c . || true)"
+  stop_nvim atm-t6
+}
 
-  # INSIDE the claimed region (not the caret line): that IS an interruption
-  local nonce2
-  nonce2="$(atm status --json | jget nonce)"
-  remote atm-t14 ':11<CR>'
-  remote atm-t14 'A'
-  remote atm-t14 ' human tweak inside the region'
-  remote atm-t14 '<Esc>'
-  wait_for "human edit landed inside the region" 100 bash -c \
-    'bin/atm cat | grep -q "human tweak inside the region"'
-  assert_eq "typing in the claimed region interrupts" "True" \
-    "$(atm status --json | jget interrupted)"
-  assert_contains "interruption recorded as region-scoped" "region" "$(cat "$STATE/events.log")"
-  atm submit insert --text "stale " --nonce "$nonce2" >"$ART/t14b.out" 2>&1
-  assert_eq "op prepared before the in-region edit is refused" "1" "$?"
-  assert_contains "refusal names stale_nonce" "stale_nonce" "$(cat "$ART/t14b.out")"
-  stop_nvim atm-t14
+# ------------------------------------------------------ :AgentTypeAsk
+t_ask() {
+  start_nvim atm-t7 demo/README.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t7 ':13<CR>'
+  remote atm-t7 'V'
+  remote atm-t7 '<Esc>'
+  remote atm-t7 ':AgentTypeAsk tighten this<CR>'
+  wait_for "ask recorded" 100 bash -c 'bin/atm requests | grep -q "tighten this"'
+  local req
+  req="$(atm requests | head -1)"
+  assert_eq "ask source is command" "command" "$(printf '%s' "$req" | jf source)"
+  assert_eq "ask carries the marked text" "Hello from the human." "$(printf '%s' "$req" | jf region.text)"
+  assert_eq "ask carries the region" "13 0 13 21" \
+    "$(printf '%s' "$req" | python3 -c 'import json,sys; r=json.load(sys.stdin)["region"]; print(r["line1"], r["col1"], r["line2"], r["col2"])')"
+  stop_nvim atm-t7
+
+  # without a mark the request carries where the cursor was
+  start_nvim atm-t7b demo/README.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t7b ':5<CR>'
+  remote atm-t7b ':AgentTypeAsk<CR>'
+  wait_for "mark-less ask recorded" 100 bash -c 'bin/atm requests | grep -q "\"cursor\""'
+  req="$(atm requests | head -1)"
+  assert_eq "mark-less ask has no region" "None" "$(printf '%s' "$req" | jf region)"
+  assert_eq "mark-less ask carries the cursor line number" "5" "$(printf '%s' "$req" | jf cursor.line)"
+  assert_eq "mark-less ask carries the cursor line text" "## Notes" "$(printf '%s' "$req" | jf cursor.text)"
+  assert_eq "mark-less ask has an empty prompt" "" "$(printf '%s' "$req" | jf prompt)"
+  stop_nvim atm-t7b
+}
+
+# ------------------------------------------------------------- all buffers
+t_buffers() {
+  start_nvim atm-t8 demo/README.md -c 'set hidden' -c 'AgentTypeStart auto' || return 1
+  remote atm-t8 ':e demo/RECORDING.md<CR>'
+  wait_for "a buffer opened later is shared too" 100 bash -c 'bin/atm buffers | grep -q RECORDING'
+  assert_eq "both buffers listed" "2" "$(atm buffers | grep -c .)"
+  assert_eq "second buffer text readable by name" "# Project notes" "$(atm cat RECORDING.md | sed -n 1p)"
+  assert_eq "buffer count in atm cat headers" "2" "$(atm cat | grep -c '^=== buffer')"
+  assert_not_contains "untouched buffer is not modified" "(modified)" "$(atm buffers)"
+  atm push --buffer RECORDING.md --expect "The service exposes a JSON API." \
+    --text "The service exposes a JSON API, documented." >"$ART/t8a.out" 2>&1
+  assert_eq "push into the buffer named by the agent" "0" "$?"
+  assert_contains "second buffer changed" "documented." "$(atm cat RECORDING.md | sed -n 5p)"
+  assert_not_contains "first buffer untouched" "documented." "$(atm cat README.md)"
+  assert_contains "modified flag is published" "RECORDING.md (modified)" "$(atm buffers)"
+
+  # default target: the buffer of the latest request
+  remote atm-t8 ':b README.md<CR>'
+  remote atm-t8 ':AgentTypeAsk look at this buffer<CR>'
+  wait_for "request for the first buffer" 100 bash -c \
+    'bin/atm requests | grep -q "look at this buffer"'
+  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t8b.out" 2>&1
+  assert_eq "push without --buffer goes to the buffer of the latest request" "0" "$?"
+  assert_contains "landed in the first buffer" "Hello from the agent." "$(atm cat README.md)"
+
+  atm push --buffer nope.md --expect "a" --text "b" >"$ART/t8c.out" 2>&1
+  assert_eq "unknown buffer is refused" "1" "$?"
+  assert_contains "refusal names the buffer" "no shared buffer" "$(cat "$ART/t8c.out")"
+
+  remote atm-t8 ':b RECORDING.md<CR>'
+  remote atm-t8 ':bd!<CR>'
+  wait_for "a closed buffer stops being shared" 100 bash -c '! bin/atm buffers | grep -q RECORDING'
+  stop_nvim atm-t8
+}
+
+# --------------------------------------------- requests close when answered
+t_requests_close() {
+  start_nvim atm-t9 demo/README.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t9 ':1<CR>'
+  remote atm-t9 'o'
+  remote atm-t9 '# agent: add an exclamation to the title'
+  remote atm-t9 '<Esc>'
+  wait_for "request recorded" 100 bash -c 'bin/atm requests | grep -q "exclamation"'
+  assert_eq "the request id is its event number" "2" "$(atm requests | head -1 | jf id)"
+  # answer the request: replace title + request line in one write
+  atm push --expect $'# agent-type-with-me demo document\n# agent: add an exclamation to the title\n' \
+    --text $'# agent-type-with-me demo document!\n' >"$ART/t9a.out" 2>&1
+  assert_eq "one write replaces the title and the request line" "0" "$?"
+  assert_contains "title changed" "demo document!" "$(line 1)"
+  assert_not_contains "answered agent: line removed" "# agent:" "$(buffer)"
+  assert_eq "no open requests left" "0" "$(atm requests | grep -c . || true)"
+  assert_eq "answered request still listed with --all" "1" "$(atm requests --all | grep -c .)"
+  assert_eq "answered request is closed" "False" "$(atm requests --all | head -1 | jf open)"
+  assert_eq "state counts open requests" "0" "$(atm status --json | jget requests_open)"
+  stop_nvim atm-t9
+
+  # --request scopes an otherwise ambiguous quote to the request's text
+  start_nvim atm-t9b demo/RECORDING.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t9b ':5<CR>'
+  remote atm-t9b 'V'
+  remote atm-t9b '<Esc>'
+  remote atm-t9b ':AgentTypeAsk rewrite the intro<CR>'
+  wait_for "request with a marked region" 100 bash -c 'bin/atm requests | grep -q "rewrite the intro"'
+  local id
+  id="$(atm requests | head -1 | jf id)"
+  atm push --expect "The" --text "A" >"$ART/t9b.out" 2>&1
+  assert_eq "an ambiguous quote is refused without --request" "1" "$?"
+  assert_contains "refusal names the ambiguity" "ambiguous_text" "$(cat "$ART/t9b.out")"
+  atm push --request "$id" --expect "The" --text "A" >"$ART/t9c.out" 2>&1
+  assert_eq "the same quote is unique inside the request" "0" "$?"
+  assert_eq "scoped write landed in the marked line" "A service exposes a JSON API." \
+    "$(atm cat RECORDING.md | sed -n 5p)"
+  assert_contains "other occurrence untouched" "The legacy flag" "$(atm cat RECORDING.md)"
+  assert_eq "the write answered the request" "0" "$(atm requests | grep -c . || true)"
+  stop_nvim atm-t9b
 }
 
 # ------------------------------------------------------------- review prompt
 t_review() {
-  start_nvim atm-t6 demo/README.md -c 'AgentTypeStart' || return 1
+  start_nvim atm-t10 demo/README.md -c 'AgentTypeStart' || return 1
   assert_eq "default mode is review" "review" "$(atm status --json | jget mode)"
 
-  # (a) nothing happens until the human accepts (keypress y in the prompt)
-  atm submit insert --text "reviewed " --timeout 30 >"$ART/t6a.out" 2>&1 &
+  atm push --expect "Hello from the human." --text "reviewed" --timeout 30 >"$ART/t10a.out" 2>&1 &
   local sub=$!
   sleep 0.8
   if [ -f "$STATE/resp-000001.json" ]; then
-    fail_test "edit applied without human confirmation"
+    fail_test "write applied without human confirmation"
   else
-    pass "edit waits for the human (review mode)"
+    pass "write waits for the human (review mode)"
   fi
-  remote atm-t6 'y'
+  remote atm-t10 'y'
   wait "$sub"
-  assert_eq "accepted edit exit code" "0" "$?"
-  assert_contains "accepted edit response" '"ok": true' "$(cat "$ART/t6a.out")"
-  assert_contains "accepted text in buffer" "reviewed " "$(atm cat)"
+  assert_eq "accepted write exit code" "0" "$?"
+  assert_contains "accepted text in buffer" "reviewed" "$(buffer)"
 
-  # (b) reject
-  atm submit insert --text "rejected " --timeout 30 >"$ART/t6b.out" 2>&1 &
+  atm push --expect "reviewed" --text "rejected" --timeout 30 >"$ART/t10b.out" 2>&1 &
   sub=$!
   sleep 0.8
-  remote atm-t6 'n'
+  remote atm-t10 'n'
   wait "$sub"
-  assert_eq "rejected edit exit code" "1" "$?"
-  assert_contains "rejection reason" "rejected_by_user" "$(cat "$ART/t6b.out")"
-  assert_not_contains "rejected text NOT in buffer" "rejected " "$(atm cat)"
+  assert_eq "rejected write exit code" "1" "$?"
+  assert_contains "rejection reason" "rejected_by_user" "$(cat "$ART/t10b.out")"
+  assert_not_contains "rejected text NOT in buffer" "rejected" "$(buffer)"
+  assert_contains "review decision is in the feed" '"kind": "review"' "$(atm notifications)"
 
-  # (c) accept-all switches to auto mode and applies the pending edit
-  atm submit insert --text "autoword " --timeout 30 >"$ART/t6c.out" 2>&1 &
+  atm push --expect "reviewed" --text "autoword" --timeout 30 >"$ART/t10c.out" 2>&1 &
   sub=$!
   sleep 0.8
-  remote atm-t6 'a'
+  remote atm-t10 'a'
   wait "$sub"
   assert_eq "accept-all exit code" "0" "$?"
   assert_eq "mode switched to auto" "auto" "$(atm status --json | jget mode)"
-  assert_contains "autoword applied" "autoword " "$(atm cat)"
 
-  # (d) auto mode applies directly, no prompt
-  atm type "direct " >"$ART/t6d.out" 2>&1
-  assert_eq "auto mode direct apply" "0" "$?"
-
-  # (e) back to review; decide via :AgentTypeAnswer (no focus needed)
-  remote atm-t6 ':AgentTypeMode review<CR>'
-  atm submit insert --text "answered " --timeout 30 >"$ART/t6e.out" 2>&1 &
+  remote atm-t10 ':AgentTypeMode review<CR>'
+  atm type "answered" --timeout 30 >"$ART/t10d.out" 2>&1 &
   sub=$!
   sleep 0.8
-  remote atm-t6 ':AgentTypeAnswer y<CR>'
+  remote atm-t10 ':AgentTypeAnswer y<CR>'
   wait "$sub"
   assert_eq "answer-by-command exit code" "0" "$?"
-  assert_contains "answered text in buffer" "answered " "$(atm cat)"
-  stop_nvim atm-t6
+  assert_contains "answered text in buffer" "autowordanswered" "$(buffer)"
+  stop_nvim atm-t10
 }
 
-# ------------------------------------------------------------------ ops soup
-t_ops() {
-  start_nvim atm-t7 demo/README.md -c 'AgentTypeStart auto' || return 1
+# ------------------------------------------------------------- atm wait
+t_wait() {
+  start_nvim atm-t11 demo/README.md -c 'AgentTypeStart auto' || return 1
+  bin/atm wait --after 1 >"$ART/t11a.out" 2>&1 &
+  local sub=$!
+  sleep 0.6
+  if kill -0 "$sub" 2>/dev/null; then
+    pass "wait blocks while nothing happens"
+  else
+    fail_test "wait returned before any event"
+  fi
+  remote atm-t11 'gg'
+  remote atm-t11 'ix'
+  remote atm-t11 '<Esc>'
+  wait "$sub"
+  assert_eq "wait ends on the human's edit" "0" "$?"
+  assert_contains "wait printed the edit" '"kind": "human_edit"' "$(cat "$ART/t11a.out")"
+  assert_contains "wait event names the buffer" '"bufname": "README.md"' "$(cat "$ART/t11a.out")"
 
-  atm submit move --line 1 --col 0 >/dev/null
-  assert_eq "move ok" "0" "$?"
-  assert_eq "move does not bump revision" "0" "$(atm status --json | jget revision)"
-
-  atm submit insert_at --line 1 --col 0 --text "HDR " >/dev/null
-  assert_eq "insert_at ok" "0" "$?"
-  assert_contains "insert_at landed at the top" "HDR # agent-type-with-me demo document" "$(atm cat)"
-
-  atm submit backspace --count 4 >/dev/null
-  assert_eq "backspace ok" "0" "$?"
-  assert_not_contains "backspace removed the prefix" "HDR # agent-type-with-me" "$(atm cat)"
-
-  atm submit replace_line --line 5 --text "## Notes (agent edited)" >/dev/null
-  assert_eq "replace_line ok" "0" "$?"
-  assert_contains "replace_line landed" "## Notes (agent edited)" "$(atm cat)"
-
-  atm submit delete_line --line 5 >/dev/null
-  assert_eq "delete_line ok" "0" "$?"
-  assert_not_contains "delete_line removed the line" "Notes (agent edited)" "$(atm cat)"
-
-  atm submit insert --text "$(python3 -c 'print("x" * 300)')" >"$ART/t7big.out" 2>&1
-  assert_eq "oversized insert is rejected" "1" "$?"
-  assert_contains "size limit reason" "too_large" "$(cat "$ART/t7big.out")"
-
-  atm submit insert_at --line 999 --col 0 --text hi >"$ART/t7oor.out" 2>&1
-  assert_eq "out-of-range insert rejected" "1" "$?"
-  assert_contains "range reason" "line_out_of_range" "$(cat "$ART/t7oor.out")"
-
-  atm submit move --line 1 --col 0 >/dev/null
-  atm submit backspace --count 3 >"$ART/t7bs.out" 2>&1
-  assert_eq "backspace at line start rejected" "1" "$?"
-  assert_contains "line-start reason" "backspace_at_line_start" "$(cat "$ART/t7bs.out")"
-
-  # unknown op through the raw protocol (CLI choices would catch it earlier)
-  python3 -c '
-import sys
-sys.path.insert(0, "python")
-import atm_core as core
-try:
-    core.raise_on_reject(core.submit(core.find_dir(None), "bogus", {}, timeout=5))
-    sys.exit("bogus op unexpectedly applied")
-except core.AtmError as exc:
-    assert "unknown_op" in str(exc), str(exc)
-' >"$ART/t7unk.out" 2>&1
-  assert_eq "unknown op rejected by the plugin" "0" "$?"
-
-  # replayed seq is stale
-  python3 -c '
-import sys
-sys.path.insert(0, "python")
-import atm_core as core
-resp = core.submit(core.find_dir(None), "insert", {"text": "x "}, expect={"seq": 1}, timeout=5)
-assert resp["ok"] is False and resp["error"] == "stale_seq", resp
-print("stale_seq ok")
-' >"$ART/t7seq.out" 2>&1
-  assert_eq "replayed seq rejected" "0" "$?"
-  assert_contains "stale_seq reason present" "stale_seq ok" "$(cat "$ART/t7seq.out")"
-  stop_nvim atm-t7
-}
-
-# ---------------------------------------------------------------------- diff
-t_diff() {
-  start_nvim atm-t8 demo/README.md -c 'AgentTypeStart auto' || return 1
-
-  cat >"$ART/d1.patch" <<'EOF'
---- a/demo/README.md
-+++ b/demo/README.md
-@@ -13 +13 @@
--Hello from the human.
-+Hello from the agent (patched by a unified diff).
-EOF
-  atm submit apply_diff --file "$ART/d1.patch" >"$ART/t8a.out" 2>&1
-  assert_eq "diff applied" "0" "$?"
-  assert_contains "patched line in buffer" \
-    "Hello from the agent (patched by a unified diff)." "$(atm cat)"
-  assert_eq "one revision per diff" "1" "$(atm status --json | jget revision)"
-
-  # same diff again: context no longer matches -> rejected, buffer untouched
-  atm submit apply_diff --file "$ART/d1.patch" >"$ART/t8b.out" 2>&1
-  assert_eq "mismatched diff rejected" "1" "$?"
-  assert_contains "context mismatch reason" "context_mismatch" "$(cat "$ART/t8b.out")"
-  assert_eq "revision untouched by rejected diff" "1" "$(atm status --json | jget revision)"
-
-  cat >"$ART/d2.patch" <<'EOF'
---- a/demo/README.md
-+++ b/demo/README.md
-@@ -1 +1 @@
--# agent-type-with-me demo document
-+# agent-type-with-me demo document (co-edited)
-@@ -3 +3 @@
--This buffer is what the human and the agent edit together, live.
-+This buffer is what the human and the agent edit together, LIVE, via diffs.
-EOF
-  atm submit apply_diff --file "$ART/d2.patch" >"$ART/t8c.out" 2>&1
-  assert_eq "multi-hunk diff applied" "0" "$?"
-  assert_contains "hunk 1 applied" "demo document (co-edited)" "$(atm cat)"
-  assert_contains "hunk 2 applied" "together, LIVE, via diffs." "$(atm cat)"
-  assert_eq "one revision for the whole multi-hunk diff" "2" "$(atm status --json | jget revision)"
-  stop_nvim atm-t8
+  local last
+  last="$(atm notifications | tail -1 | jf n)"
+  bin/atm wait --after "$last" >"$ART/t11b.out" 2>&1 &
+  sub=$!
+  sleep 0.4
+  remote atm-t11 ':AgentTypeStop<CR>'
+  wait "$sub"
+  assert_eq "wait ends when the session stops" "0" "$?"
+  assert_contains "wait printed the stop" '"kind": "session_stop"' "$(cat "$ART/t11b.out")"
+  stop_nvim atm-t11
 }
 
 # ---------------------------------------------------------------- human undo
 t_undo() {
-  start_nvim atm-t9 demo/README.md -c 'AgentTypeStart auto' || return 1
-  python3 tests/integration/fake_agent.py \
-    --sentence "one two three." --goto-line 13 --delay-ms 60 \
-    >"$ART/t9.out" 2>&1
-  assert_eq "agent typed three words" "0" "$?"
-  assert_contains "words in buffer" "Hello from the human.one two three." "$(atm cat)"
-
-  # the human hits u: nvim's own undo reverts exactly the last agent op
-  remote atm-t9 'u'
-  sleep 0.3
-  assert_contains "last agent op reverted by human undo" "one two" "$(atm cat)"
-  assert_not_contains "last word gone" "one two three." "$(atm cat)"
-  assert_contains "undo counted as a human edit in the audit log" "human_edit" "$(cat "$STATE/events.log")"
-  assert_contains "agent gets notified of the undo" '"kind": "human_edit"' "$(atm notifications)"
-  stop_nvim atm-t9
-}
-
-# ---------------------------------------------------------------- stop cleanly
-t_stop() {
-  start_nvim atm-t10 demo/README.md -c 'AgentTypeStart auto' || return 1
-  remote atm-t10 ':AgentTypeStop<CR>'
-  sleep 0.3
-  atm status >"$ART/t10.out" 2>&1
-  assert_eq "cli sees the session stopped" "3" "$?"
-  assert_contains "stopped reason reported" "user_stop" "$(atm status --json 2>/dev/null || cat "$STATE/state.json")"
-  assert_contains "session_stop notification" '"kind": "session_stop"' "$(atm notifications)"
-  stop_nvim atm-t10
-
-  # bang: stop WITHOUT reverting the agent's declared section
-  start_nvim atm-t10b demo/README.md -c 'AgentTypeStart auto' || return 1
-  atm submit region --line 13 --count 1 --text "reworking" >/dev/null
-  atm submit replace_line --line 13 --text "Keep me." >/dev/null
-  remote atm-t10b ':AgentTypeStop!<CR>'
-  sleep 0.4
-  assert_contains "bang keeps the agent's edits" "Keep me." "$(atm cat)"
-  stop_nvim atm-t10b
-}
-
-# ------------------------- stop while a section is active: abort and restore
-t_abort_restore() {
-  start_nvim atm-t17 demo/README.md -c 'AgentTypeStart auto' || return 1
-  # the agent declares its section and edits it
-  atm submit region --line 13 --count 1 --text "reworking the greeting" >/dev/null
-  assert_eq "declared section is restorable" "True" "$(atm status --json | jget restorable)"
-  atm submit replace_line --line 13 --text "Agent was here." >/dev/null
-  assert_contains "agent edit applied" "Agent was here." "$(atm cat)"
-
-  # the human stops: the section reverts, and the agent's calls start failing
-  remote atm-t17 ':AgentTypeStop<CR>'
-  sleep 0.4
-  assert_contains "working section reverted" "Hello from the human." "$(atm cat)"
-  assert_not_contains "agent edit gone" "Agent was here." "$(atm cat)"
-  assert_contains "restore recorded in the audit log" $'\trestore\t' "$(cat "$STATE/events.log")"
-  atm status >"$ART/t17.out" 2>&1
-  assert_eq "session is over for the agent" "3" "$?"
-  assert_contains "the abort reason is explicit" "user_abort_restored" "$(cat "$ART/t17.out")"
-  atm submit insert --text "late " >"$ART/t17b.out" 2>&1
-  assert_eq "late submit is a failed tool call" "3" "$?"
-  assert_contains "late submit explains why" "not active" "$(cat "$ART/t17b.out")"
-  stop_nvim atm-t17
-}
-
-# ------------------------------------------------- MCP server against live nvim
-t_mcp_live() {
-  start_nvim atm-t11 demo/README.md -c 'AgentTypeStart auto' || return 1
-  python3 - >"$ART/t11.out" <<'EOF'
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-repo = Path.cwd()
-calls = [
-    {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
-    {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-     "params": {"name": "atm_status", "arguments": {}}},
-    {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-     "params": {"name": "atm_type", "arguments": {"text": "via mcp "}}},
-    {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-     "params": {"name": "atm_cat", "arguments": {}}},
-]
-payload = "".join(json.dumps(c) + "\n" for c in calls)
-proc = subprocess.run(
-    [sys.executable, str(repo / "bin" / "atm-mcp")],
-    input=payload, capture_output=True, text=True, timeout=60,
-)
-replies = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-by_id = {r["id"]: r for r in replies}
-status_text = by_id[2]["result"]["content"][0]["text"]
-assert json.loads(status_text)["active"] is True, status_text
-type_text = by_id[3]["result"]["content"][0]["text"]
-assert json.loads(type_text)["ok"] is True, type_text
-cat_text = json.loads(by_id[4]["result"]["content"][0]["text"])["content"]
-assert "via mcp" in cat_text, cat_text
-print("mcp live ok")
-EOF
-  assert_eq "mcp tools drove the live buffer" "0" "$?"
-  assert_contains "mcp evidence line" "mcp live ok" "$(cat "$ART/t11.out")"
-  assert_contains "mcp-typed text in buffer" "via mcp " "$(atm cat)"
-  stop_nvim atm-t11
-}
-
-# ------------------------------------------------- marked text (selection)
-t_selection() {
   start_nvim atm-t12 demo/README.md -c 'AgentTypeStart auto' || return 1
-  remote atm-t12 ':13<CR>'
-  remote atm-t12 'V'
-  remote atm-t12 '<Esc>'
-  wait_for "human marked line 13 (linewise)" 100 python3 -c '
-import json, os
-state = json.load(open(os.path.join(os.environ["ATM_DIR"], "state.json")))
-sel = state.get("selection")
-assert sel == [13, 0, 13, 21], sel
-'
-  assert_contains "selection visible in atm status" "13,0 -> 13,21" "$(atm status)"
+  atm push --expect "Hello from the human." --text "Hello from the agent." >/dev/null 2>&1
+  assert_eq "agent write applied" "0" "$?"
+  remote atm-t12 'u'
+  sleep 0.5
+  assert_contains "nvim's own undo reverts the agent's write" "Hello from the human." "$(buffer)"
+  assert_contains "undo counted as a human edit in the audit log" "human_edit" "$(cat "$STATE/events.log")"
+  wait_for "agent gets notified of the undo" 100 sh -c \
+    'bin/atm notifications | grep -q "\"kind\": \"human_edit\""'
   stop_nvim atm-t12
 }
 
-# ------------------------------------------- agent declares a work section
-t_region() {
-  start_nvim atm-t13 demo/README.md -c 'AgentTypeStart auto' || return 1
-
-  atm submit region --line 5 --count 3 --text "tightening the intro" >"$ART/t13a.out" 2>&1
-  assert_eq "region declared" "0" "$?"
-  assert_eq "region published in state" "[5,7]" "$(atm status --json | jget region | tr -d ' ')"
-  assert_eq "region note published" "tightening the intro" "$(atm status --json | jget region_note)"
-  assert_contains "region visible in atm status" "5-7: tightening the intro" "$(atm status)"
-  assert_eq "region does not bump revision" "0" "$(atm status --json | jget revision)"
-
-  atm submit region --line 0 >"$ART/t13b.out" 2>&1
-  assert_eq "region cleared" "0" "$?"
-  assert_eq "region gone from state" "None" "$(atm status --json | jget region)"
-
-  atm submit region --line 999 --count 2 >"$ART/t13c.out" 2>&1
-  assert_eq "out-of-range region rejected" "1" "$?"
-  assert_contains "range reason" "line_out_of_range" "$(cat "$ART/t13c.out")"
+# ------------------------------------------------------------- stop cleanly
+t_stop() {
+  start_nvim atm-t13 demo/README.md \
+    -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
+    -c 'AgentTypeStart auto' || return 1
+  atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
+    >"$ART/t13a.out" 2>&1 &
+  local sub=$!
+  wait_for "write in progress" 100 bash -c 'bin/atm cat README.md | grep -q "long replacement"'
+  remote atm-t13 ':AgentTypeStop<CR>'
+  wait "$sub"
+  assert_eq "the write in progress fails cleanly" "1" "$?"
+  assert_contains "failure names the stop" "session_stopped" "$(cat "$ART/t13a.out")"
+  assert_contains "stopping undid the write in progress" "Hello from the human." "$(saved_buffer atm-t13)"
+  atm status >"$ART/t13b.out" 2>&1
+  assert_eq "cli sees the session stopped" "3" "$?"
+  assert_contains "session_stop notification" '"kind": "session_stop"' "$(atm notifications)"
+  assert_eq "buffer snapshots are removed on stop" "0" "$([ -d "$STATE/buffers" ] && echo 1 || echo 0)"
+  assert_eq "briefing removed on stop" "0" "$([ -f "$STATE/AGENT.md" ] && echo 1 || echo 0)"
   stop_nvim atm-t13
+
+  # bang: stop WITHOUT undoing the write in progress
+  start_nvim atm-t13b demo/README.md \
+    -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
+    -c 'AgentTypeStart auto' || return 1
+  atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
+    >"$ART/t13c.out" 2>&1 &
+  sub=$!
+  wait_for "write in progress (bang)" 100 bash -c 'bin/atm cat README.md | grep -q "long replacement"'
+  remote atm-t13b ':AgentTypeStop!<CR>'
+  wait "$sub"
+  assert_contains "bang keeps what was typed so far" "long replacement" "$(saved_buffer atm-t13b)"
+  stop_nvim atm-t13b
+
+  # a late call after the stop is a failed call, never a hang
+  start_nvim atm-t13c demo/README.md -c 'AgentTypeStart auto' || return 1
+  remote atm-t13c ':AgentTypeStop<CR>'
+  sleep 0.4
+  atm push --expect "Hello" --text "late" >"$ART/t13d.out" 2>&1
+  assert_eq "late push is a failed tool call" "3" "$?"
+  assert_contains "late push explains why" "not active" "$(cat "$ART/t13d.out")"
+  stop_nvim atm-t13c
 }
 
-# --------------------------------------------------- agent scratch buffers
+# ------------------------------------------------------------- scratch panel
 t_scratch() {
-  start_nvim atm-t16 demo/README.md -c 'AgentTypeStart auto' || return 1
-
-  atm submit scratch --style bottom --text "agent plan:
-1. tighten the intro
-2. update the flags" >"$ART/t16a.out" 2>&1
-  assert_eq "copen-style scratch opened" "0" "$?"
+  start_nvim atm-t14 demo/README.md -c 'AgentTypeStart auto' || return 1
+  atm scratch --style bottom --text "answer: the --plain-errors flag is gone." >"$ART/t14a.out" 2>&1
+  assert_eq "scratch panel opened" "0" "$?"
   local probe
-  probe="$(atm status --json | python3 -c 'import json,sys; s=json.load(sys.stdin).get("scratch") or {}; print((s.get("style") or "-"), (s.get("lines") or 0), (s.get("preview") or "-"), "yes" if s.get("win") else "no")')"
-  assert_eq "scratch state (style lines preview win)" "bottom 3 agent plan: yes" "$probe"
-
-  atm submit scratch --text "updated plan, window stays" >"$ART/t16b.out" 2>&1
+  probe="$(atm status --json | python3 -c 'import json,sys; s=json.load(sys.stdin).get("scratch") or {}; print((s.get("style") or "-"), (s.get("lines") or 0), "yes" if s.get("win") else "no")')"
+  assert_eq "scratch state (style lines win)" "bottom 1 yes" "$probe"
+  atm scratch --text "updated answer" >"$ART/t14b.out" 2>&1
   assert_eq "scratch content updated in place" "0" "$?"
-  assert_contains "updated content visible" "updated plan, window stays" "$(atm status --json)"
-
-  atm submit scratch --text "" >"$ART/t16c.out" 2>&1
+  assert_contains "updated content visible" "updated answer" "$(atm status --json)"
+  atm scratch --text "" >"$ART/t14c.out" 2>&1
   assert_eq "empty text closes the scratch" "0" "$?"
   assert_eq "scratch gone from state" "None" "$(atm status --json | jget scratch)"
-
-  python3 -c '
+  python3 - >"$ART/t14d.out" 2>&1 <<'EOF'
+import os
 import sys
+
 sys.path.insert(0, "python")
 import atm_core as core
+
 try:
-    core.raise_on_reject(core.submit(core.find_dir(None), "scratch", {"text": "x", "style": "diagonal"}, timeout=5))
-    sys.exit("diagonal style unexpectedly accepted")
+    core.scratch(core.find_dir(os.environ["ATM_DIR"]), "x", style="diagonal")
 except core.AtmError as exc:
-    assert "bad_arg_style" in str(exc), str(exc)
-' >"$ART/t16d.out" 2>&1
-  assert_eq "bad style rejected by the plugin" "0" "$?"
-  stop_nvim atm-t16
+    assert "bad_arg_style" in str(exc), exc
+    print("bad style refused")
+EOF
+  assert_eq "bad style refused by the plugin" "0" "$?"
+  stop_nvim atm-t14
 }
 
-# ------------------------------------- mark-and-ask (:AgentTypeAsk) flow
-t_ask() {
+# ------------------------------------------- limits and missing preconditions
+t_limits() {
   start_nvim atm-t15 demo/README.md -c 'AgentTypeStart auto' || return 1
-  remote atm-t15 ':5<CR>V2j<Esc>'
-  remote atm-t15 ':AgentTypeAsk rewrite this section tighter<CR>'
-  wait_for "request recorded" 100 bash -c 'bin/atm requests | grep -q "rewrite this section tighter"'
-  local req
-  req="$(atm requests | head -1)"
-  assert_contains "request carries the selection" '"selection": [5, 0, 7, 55]' "$req"
-  assert_contains "request carries the marked content" "- The agent types word by word" "$req"
-  assert_contains "prompt recorded in audit log" "human_request" "$(cat "$STATE/events.log")"
+  atm push --expect "Hello from the human." --text "$(python3 -c 'print("x" * 5000)')" >"$ART/t15a.out" 2>&1
+  assert_eq "oversized push is rejected" "1" "$?"
+  assert_contains "size limit reason" "too_large" "$(cat "$ART/t15a.out")"
+  assert_not_contains "oversized push changed nothing" "xxxx" "$(buffer)"
+
+  atm type "too early" >"$ART/t15b.out" 2>&1
+  assert_eq "typing before any push is refused" "1" "$?"
+  assert_contains "refusal explains push comes first" "no_position" "$(cat "$ART/t15b.out")"
+
+  remote atm-t15 ':e demo/RECORDING.md<CR>'
+  remote atm-t15 ':AgentTypeAsk two buffers now<CR>'
+  wait_for "second buffer shared" 100 bash -c 'bin/atm buffers | grep -q RECORDING'
+  atm push --expect "Hello from the human." --text "x" >"$ART/t15c.out" 2>&1
+  assert_eq "without --buffer the write targets the latest request's buffer" "1" "$?"
+  assert_contains "so text of the other buffer is not found there" "stale_text" "$(cat "$ART/t15c.out")"
+  atm push --expect "Errors come back as plain text" --text "Errors come back as JSON" >"$ART/t15d.out" 2>&1
+  assert_eq "text of the request's buffer is found" "0" "$?"
+  assert_contains "landed in that buffer" "come back as JSON" "$(atm cat RECORDING.md)"
   stop_nvim atm-t15
 }
 
-# ---------------------------------------------------------------------- main
 # ------------------------------------------- opt-in debug side panel
 t_debug() {
-  start_nvim atm-t18 demo/README.md -c 'AgentTypeStart auto' || return 1
-  debug_probe() { # write the debug buffer + window count into /state
-    remote atm-t18 ':lua local b=vim.fn.bufnr("agent_type://debug"); local w=0; for _,x in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_buf(x)==b then w=w+1 end end; local f=io.open("/state/debug.txt","w"); if b == -1 then f:write("missing wins="..w) else f:write("wins="..w.."\n"..table.concat(vim.api.nvim_buf_get_lines(b,0,-1,false),"\n")) end; f:close()<CR>'
+  start_nvim atm-t16 demo/README.md -c 'AgentTypeStart auto' || return 1
+  debug_probe() {
+    remote atm-t16 ':lua local b=vim.fn.bufnr("agent_type://debug"); local w=0; for _,x in ipairs(vim.api.nvim_list_wins()) do if vim.api.nvim_win_get_buf(x)==b then w=w+1 end end; local f=io.open("/state/debug.txt","w"); if b == -1 then f:write("missing wins="..w) else f:write("wins="..w.."\n"..table.concat(vim.api.nvim_buf_get_lines(b,0,-1,false),"\n")) end; f:close()<CR>'
     sleep 0.3
   }
-
-  atm submit insert --text "debugme " >/dev/null
+  atm push --expect "Hello from the human." --text "debugme" >/dev/null 2>&1
   debug_probe
   assert_contains "debug panel is closed by default" "missing" "$(cat "$STATE/debug.txt")"
-
-  remote atm-t18 ':AgentTypeDebug<CR>'
+  remote atm-t16 ':AgentTypeDebug<CR>'
   sleep 0.4
   debug_probe
   local probe
   probe="$(cat "$STATE/debug.txt")"
   assert_contains "debug panel opens in a split" "wins=1" "$probe"
-  assert_contains "panel shows the op the agent sent" "insert" "$probe"
+  assert_contains "panel shows the write the agent sent" "push" "$probe"
   assert_contains "panel shows the answer nvim returned" "ok (revision" "$probe"
-
-  remote atm-t18 ':AgentTypeDebug<CR>'
+  remote atm-t16 ':AgentTypeDebug<CR>'
   sleep 0.3
   debug_probe
   assert_contains "debug panel toggles off" "wins=0" "$(cat "$STATE/debug.txt")"
-  stop_nvim atm-t18
+  stop_nvim atm-t16
 }
 
-# ------------------------------------------- configurable typing animation
+# ------------------------------------------- typing animation and its bounds
 t_typing_speed() {
-  now_ms() { python3 -c 'import time; print(time.monotonic_ns() // 1_000_000)'; }
-
-  # animated: 80 ms/char, capped; one logical op = one revision
-  start_nvim atm-t19 demo/README.md -c 'lua vim.g.agent_type_typing_ms = 80' -c 'AgentTypeStart auto' || return 1
-  local rev0 rev1 t0 t1 delta
-  rev0="$(atm status --json | jget revision)"
+  # animated: 80 ms/char, capped at the default 700 ms per write
+  start_nvim atm-t17 demo/README.md -c 'lua vim.g.agent_type_typing_ms = 80' -c 'AgentTypeStart auto' || return 1
+  local t0 t1 delta
   t0="$(now_ms)"
-  atm submit insert --text "abcdefghijklmnopqrst" >/dev/null
+  atm push --expect "Hello from the human." --text "abcdefghijklmnopqrst" >/dev/null 2>&1
   t1="$(now_ms)"
   delta=$((t1 - t0))
-  rev1="$(atm status --json | jget revision)"
-  assert_eq "animated write bumps revision once" "$((rev0 + 1))" "$rev1"
-  assert_eq "typing speed published in state" "80" \
-    "$(atm status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["limits"]["typing_ms"])')"
-  if [ "$delta" -ge 400 ]; then
-    pass "typing animation paced the write (${delta}ms)"
+  assert_eq "animated write bumps revision once" "1" "$(atm status --json | jget revision)"
+  assert_eq "typing speed published in state" "80" "$(atm status --json | jget typing_ms)"
+  if [ "$delta" -ge 450 ] && [ "$delta" -le 2000 ]; then
+    pass "typing animation paced the write (${delta}ms, capped)"
   else
-    fail_test "typing animation too fast: ${delta}ms"
+    fail_test "typing animation out of bounds: ${delta}ms"
   fi
-  stop_nvim atm-t19
+  stop_nvim atm-t17
 
   # instant: speed 0 disables the animation
-  start_nvim atm-t19b demo/README.md -c 'lua vim.g.agent_type_typing_ms = 0' -c 'AgentTypeStart auto' || return 1
+  start_nvim atm-t17b demo/README.md -c 'lua vim.g.agent_type_typing_ms = 0' -c 'AgentTypeStart auto' || return 1
   t0="$(now_ms)"
-  atm submit insert --text "abcdefghijklmnopqrst" >/dev/null
+  atm push --expect "Hello from the human." --text "abcdefghijklmnopqrst" >/dev/null 2>&1
   t1="$(now_ms)"
   delta=$((t1 - t0))
   if [ "$delta" -le 500 ]; then
@@ -606,28 +571,53 @@ t_typing_speed() {
   else
     fail_test "instant write too slow: ${delta}ms"
   fi
-  stop_nvim atm-t19b
-
-  # a human keystroke mid-write stops the animation immediately (failed call)
-  start_nvim atm-t19c demo/README.md -c 'lua vim.g.agent_type_typing_ms = 150' -c 'AgentTypeStart auto' || return 1
-  atm submit move --line 13 --col 21 >/dev/null
-  atm submit insert --text "0123456789abcdefghij" --timeout 10 >"$ART/t19.out" 2>&1 &
-  local sub=$!
-  sleep 0.45
-  remote atm-t19c ':13<CR>'
-  remote atm-t19c 'A'
-  remote atm-t19c ' human interrupt'
-  remote atm-t19c '<Esc>'
-  wait "$sub"
-  local rc=$?
-  assert_eq "mid-write interruption fails the tool call" "1" "$rc"
-  assert_contains "failure names the interruption" "interrupted_by_human" "$(cat "$ART/t19.out")"
-  assert_eq "interruption flag set" "True" "$(atm status --json | jget interrupted)"
-  assert_contains "human text survived" "human interrupt" "$(atm cat)"
-  stop_nvim atm-t19c
+  stop_nvim atm-t17b
 }
 
-SCENARIOS=(t_iso t_start_auto t_type_words t_selection t_stale_nonce t_interrupt t_soft_edit t_review t_ops t_diff t_undo t_stop t_abort_restore t_region t_scratch t_ask t_debug t_typing_speed t_mcp_live)
+# ----------------------------------------------------- MCP server against live nvim
+t_mcp_live() {
+  start_nvim atm-t18 demo/README.md -c 'AgentTypeStart auto' || return 1
+  python3 - >"$ART/t18.out" <<'EOF'
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+repo = Path.cwd()
+
+
+def call(i, name, arguments):
+    return json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                       "params": {"name": name, "arguments": arguments}})
+
+
+calls = [
+    json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+    call(1, "atm_buffers", {}),
+    call(2, "atm_push", {"expect": "Hello from the human.", "text": "via mcp"}),
+    call(3, "atm_cat", {"buffer": "README.md"}),
+    call(4, "atm_push", {"expect": "not there", "text": "x"}),
+]
+proc = subprocess.run(
+    [sys.executable, str(repo / "bin" / "atm"), "mcp"],
+    input="".join(c + "\n" for c in calls), capture_output=True, text=True, timeout=60,
+)
+replies = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
+assert "atm_push" in replies[0]["result"]["instructions"], replies[0]
+assert "README.md" in replies[1]["result"]["content"][0]["text"], replies[1]
+assert json.loads(replies[2]["result"]["content"][0]["text"])["ok"] is True, replies[2]
+assert "via mcp" in replies[3]["result"]["content"][0]["text"], replies[3]
+assert replies[4]["result"].get("isError") is True, replies[4]
+assert "stale_text" in replies[4]["result"]["content"][0]["text"], replies[4]
+print("mcp live ok")
+EOF
+  assert_eq "mcp tools drove the live buffer" "0" "$?"
+  assert_contains "mcp evidence line" "mcp live ok" "$(cat "$ART/t18.out")"
+  assert_contains "mcp-written text in buffer" "via mcp" "$(buffer)"
+  stop_nvim atm-t18
+}
+
+SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_comment t_ask t_buffers t_requests_close t_review t_wait t_undo t_stop t_scratch t_limits t_debug t_typing_speed t_mcp_live)
 for t in "${SCENARIOS[@]}"; do
   say ""
   say "=== $t ==="

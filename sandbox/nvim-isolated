@@ -7,21 +7,26 @@
 #   - data / state / cache: nvim's XDG defaults (~/.local/share/nvim,
 #     ~/.local/state/nvim, ~/.cache/nvim) — untouched, standard locations
 #   - collaboration session dir:
-#       ${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha256(cwd)[:12]>
+#       ${TMPDIR:-/tmp}/type-with-me/<name>-<sha256(cwd)[:8]>
 #     (the atm CLI computes the identical path; or override with $ATM_DIR)
 #
-#   bin/nvim-isolated nvim demo/README.md -c 'AgentTypeStart auto'
+#   sandbox/nvim-isolated nvim demo/README.md -c 'AgentTypeStart auto'
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
 if ! command -v nvim >/dev/null 2>&1; then
-  echo "nvim is not installed on this host — use bin/nvim-docker instead" >&2
+  echo "nvim is not installed on this host — use sandbox/nvim-docker instead" >&2
   exit 1
 fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is required (bin/atm uses it)" >&2
   exit 1
+fi
+
+# the documented usage starts with "nvim": sandbox/nvim-isolated nvim FILE...
+if [ "${1:-}" = "nvim" ]; then
+  shift
 fi
 
 # one-time configuration lives in temp, per platform TMPDIR or /tmp

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Visual demo: the real nvim TUI runs inside tmux in the sandbox container,
-# the fake agent (host side) types into it through the state machine, and
+# the agent (host side, bin/atm) writes into it through the protocol, and
 # tmux capture-pane records what the human actually sees on screen.
 #
 # The buffer is never saved to disk: this demonstrates agent interaction
@@ -36,9 +36,10 @@ docker run -d --name "$CONTAINER" \
   -u "$(id -u):$(id -g)" \
   -e HOME=/tmp/atm-home \
   -e ATM_REPO=/workspace \
+  -e ATM_HOST_REPO="$REPO" \
   -e ATM_DIR=/state \
   -e TERM=xterm-256color \
-  "$IMAGE" sh -c 'tmux -f /dev/null new-session -d -x 190 -y 42 "sh /workspace/demo/tmux_entry.sh"; exec tail -f /dev/null' >/dev/null
+  "$IMAGE" sh -c 'tmux -f /dev/null new-session -d -x 110 -y 30 "sh /workspace/demo/tmux_entry.sh"; exec tail -f /dev/null' >/dev/null
 
 die_no_session() {
   echo "demo failed: no active session in $STATE after 10s" >&2
@@ -58,6 +59,9 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 bin/atm status >/dev/null 2>&1 || die_no_session
+# dismiss the "Press ENTER" message the start notification left behind
+docker exec "$CONTAINER" tmux send-keys -t 0 Enter
+sleep 0.4
 
 capture() { # $1 = label
   echo ""
@@ -68,37 +72,35 @@ capture() { # $1 = label
 capture "collaboration enabled (review mode), buffer untouched"
 
 echo ""
-echo "== agent asks to insert 'Watch me ' -> review prompt appears =="
-bin/atm submit insert --text "Watch me " --timeout 30 >tmp/demo-submit.out 2>&1 &
+echo "== agent: replace the last line with 'Watch me type live.' -> review prompt =="
+bin/atm push --expect "Hello from the human." --text "Watch me type live." --timeout 30 >tmp/demo-submit.out 2>&1 &
 SUBMIT=$!
 sleep 0.8
-capture "the human is asked to confirm the agent's edit"
+capture "the human is asked to confirm the agent's write"
 
 echo ""
-echo "== the human presses y =="
+echo "== the human presses y: the old text goes, the new text is typed =="
 docker exec "$CONTAINER" tmux send-keys -t 0 'y'
 wait "$SUBMIT" || {
-  echo "review submit failed:"
+  echo "review write failed:"
   cat tmp/demo-submit.out
   exit 1
 }
-sleep 0.5
-capture "edit applied to the live buffer"
+sleep 0.4
+capture "write applied to the live buffer"
 
 echo ""
-echo "== human switches to auto mode; agent streams a sentence word by word =="
+echo "== human switches to auto mode; the agent keeps typing where it ended =="
 docker exec "$CONTAINER" tmux send-keys -t 0 ':AgentTypeMode auto' Enter
 sleep 0.3
-python3 tests/integration/fake_agent.py \
-  --sentence " typing live into your buffer, one word-sized op at a time." \
-  --goto-line 13 --delay-ms 250 >tmp/demo-agent.out 2>&1 &
+bin/atm type "One word at a time, while you watch." --timeout 30 >tmp/demo-agent.out 2>&1 &
 FAKE=$!
-sleep 1.4
-capture "mid-typing: the agent caret (@agent marker) follows the words"
+sleep 0.45
+capture "mid-typing: the @agent caret follows the words"
 wait "$FAKE"
 FAKE_RC=$?
 if [ "$FAKE_RC" -ne 0 ]; then
-  echo "fake agent failed (rc=$FAKE_RC):"
+  echo "agent write failed (rc=$FAKE_RC):"
   cat tmp/demo-agent.out
   exit 1
 fi
@@ -109,7 +111,7 @@ capture "sentence complete; the @agent caret sits at the end"
 
 echo ""
 echo "== proof the FILE on disk is untouched (agent edits live in the buffer) =="
-if grep -q "typing live into your buffer" demo/README.md; then
+if grep -q "Watch me type live" demo/README.md; then
   echo "UNEXPECTED: file changed on disk"
 else
   echo "demo/README.md on disk still ends with: $(tail -1 demo/README.md)"

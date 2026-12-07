@@ -1,11 +1,15 @@
--- agent_type: live human<->agent collaboration on one nvim buffer.
--- See README.md in the repository root for the protocol description.
+-- agent_type: live human<->agent collaboration on the nvim buffers.
+-- See README.md in the repository root for how it works.
 
 local session = require("agent_type.session")
+local util = require("agent_type.util")
 
 local M = {}
 
-M.version = "0.1.0"
+M.version = "0.2.0"
+
+-- The directory this plugin was installed into (its bin/ holds the agent CLI).
+M.root = util.plugin_root()
 
 function M.start(opts)
   return session.start(opts)

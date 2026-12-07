@@ -22,18 +22,29 @@ type_chunks() { # paced literal typing so the gif shows keystrokes landing
   done
 }
 
-buffer_line_of() { bin/atm cat | grep -nF -- "$1" | head -1 | cut -d: -f1; }
+buffer_line_of() { bin/atm cat RECORDING.md | grep -nF -- "$1" | head -1 | cut -d: -f1; }
 
-wait_inserts() { # $1 = number of agent word ops to wait for
+wait_writes() { # $1 = number of completed agent writes to wait for
   local i count
-  for i in $(seq 1 150); do
-    count="$(grep -c $'\tinsert\t' "$STATE/events.log" 2>/dev/null || true)"
+  for i in $(seq 1 300); do
+    count="$(grep -c $'\tpush\t' "$STATE/events.log" 2>/dev/null || true)"
     if [ "${count:-0}" -ge "$1" ]; then
       return 0
     fi
     sleep 0.1
   done
-  rec_die "agent did not type $1 words in time"
+  rec_die "agent did not complete $1 write(s) in time"
+}
+
+wait_file() { # $1 = file the scripted agent touches when a write starts
+  local i
+  for i in $(seq 1 300); do
+    if [ -f "$1" ]; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  rec_die "agent did not start in time ($1)"
 }
 
 rec_start() { # $1=file to open, $2=tmux cols, $3=tmux rows
@@ -45,7 +56,7 @@ rec_start() { # $1=file to open, $2=tmux cols, $3=tmux rows
   docker run -d --name "$CONTAINER" \
     -v "$REPO:/workspace" -v "$STATE:/state" \
     -w /workspace -u "$(id -u):$(id -g)" \
-    -e HOME=/tmp/atm-home -e ATM_REPO=/workspace -e ATM_DIR=/state -e TERM=xterm-256color \
+    -e HOME=/tmp/atm-home -e ATM_REPO=/workspace -e ATM_HOST_REPO="$REPO" -e ATM_DIR=/state -e TERM=xterm-256color \
     "$IMAGE" sh -c "tmux -f /dev/null new-session -d -x $2 -y $3 'sh /workspace/demo/tmux_entry.sh /workspace/$1'; exec tail -f /dev/null" >/dev/null
   # frame capture runs INSIDE the container: pane text plus the human's
   # cursor position taken from the live protocol state, every FRAME_MS
@@ -53,10 +64,15 @@ rec_start() { # $1=file to open, $2=tmux cols, $3=tmux rows
 while [ ! -f /workspace/tmp/rec-stop ]; do
   f="/workspace/tmp/rec-frames/f$(printf %04d $i).txt"
   tmux capture-pane -p -t 0 > "$f" 2>/dev/null
-  cur=$(grep -o "\"cursor\":\[[0-9]*,[0-9]*\]" /state/state.json 2>/dev/null | head -n 1)
-  cl=$(printf "%s" "$cur" | cut -d, -f1 | tr -dc "0-9")
-  cc=$(printf "%s" "$cur" | cut -d, -f2 | tr -dc "0-9")
-  printf "@@CURSOR %s %s\n" "${cl:-0}" "${cc:-0}" >> "$f"
+  cur=$(tmux display-message -p -t 0 "#{cursor_y} #{cursor_x}" 2>/dev/null)
+  cl=$(printf "%s" "$cur" | cut -d" " -f1 | tr -dc "0-9")
+  cc=$(printf "%s" "$cur" | cut -d" " -f2 | tr -dc "0-9")
+  cl=${cl:-0}
+  cc=${cc:-0}
+  gutter=$(awk "{ match(\$0, /^ *[0-9]+ /); print RLENGTH }" "$f" 2>/dev/null)
+  gutter=${gutter:-0}
+  [ "$cc" -gt "$gutter" ] && cc=$((cc - gutter)) || cc=0
+  printf "@@CURSOR %s %s\n" "$((cl + 1))" "$cc" >> "$f"
   i=$((i + 1))
   sleep '"${FRAME_MS:-0.35}"'
 done'
@@ -71,9 +87,9 @@ done'
 }
 
 rec_session() {
-  # a pleasant typing animation for the recording (the scripted agent can
-  # then submit quickly; the plugin paces what the viewer sees)
-  keys ':lua vim.g.agent_type_typing_ms = 25'
+  # a pleasant typing animation for the recording: 25 ms per character, and
+  # a generous cap so a whole paragraph is seen being typed
+  keys ':lua vim.g.agent_type_typing_ms = 25; vim.g.agent_type_typing_cap_ms = 6000'
   keys Enter
   keys ':AgentTypeStart auto'
   keys Enter

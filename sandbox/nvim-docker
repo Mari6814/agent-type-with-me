@@ -7,18 +7,23 @@
 #   - data / state / cache: nvim's XDG defaults INSIDE the container
 #     (ephemeral; gone with --rm)
 #   - the collaboration session dir is the host's
-#       ${ATM_DIR:-${XDG_STATE_HOME:-~/.local/state}/agent-type-with-me/<sha(REPO)[:12]>}
+#       ${ATM_DIR:-${TMPDIR:-/tmp}/type-with-me/<name>-<sha8(REPO)>}
 #     bind-mounted at /state, so the host-side atm CLI and the containerized
 #     nvim share the exact same protocol files
 #
 # Any arguments are passed to nvim, e.g.:
-#   bin/nvim-docker nvim --headless demo/README.md --listen /state/nvim.sock
+#   sandbox/nvim-docker nvim --headless demo/README.md --listen /state/nvim.sock
 #   -c 'AgentTypeStart auto'
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${ATM_NVIM_IMAGE:-agent-type-nvim:latest}"
 CONTAINER="${ATM_CONTAINER:-agent-type-nvim}"
+
+# the documented usage starts with "nvim": sandbox/nvim-docker nvim FILE...
+if [ "${1:-}" = "nvim" ]; then
+  shift
+fi
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "python3 is required (bin/atm computes the shared session dir)" >&2

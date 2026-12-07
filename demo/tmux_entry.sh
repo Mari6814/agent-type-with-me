@@ -1,6 +1,6 @@
 #!/bin/sh
 # Runs INSIDE the sandbox container: start nvim under the tmux pane with the
-# one-time temp config (XDG placement identical to bin/nvim-docker).
+# one-time temp config (XDG placement identical to sandbox/nvim-docker).
 # $1 (optional): the file to open, default demo/README.md.
 set -e
 S="$(mktemp -d "${TMPDIR:-/tmp}/atmcfg.XXXXXX")"

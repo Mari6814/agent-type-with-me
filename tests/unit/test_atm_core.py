@@ -1,4 +1,4 @@
-"""Unit tests for python/atm_core.py, bin/atm and bin/atm-mcp.
+"""Unit tests for python/atm_core.py, python/atm_mcp.py and bin/atm.
 
 Everything runs in-process against a FAKE nvim side (a thread that consumes
 request files and writes responses), so no nvim/docker is needed here.
@@ -7,6 +7,7 @@ The docker-based end-to-end scenarios live in tests/integration/.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -18,22 +19,30 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest import mock
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 REPO = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO / "python"))
-sys.path.insert(0, str(REPO / "bin"))
 
 import atm_core as core
+import atm_mcp as mcp
 
 # bin/atm has no .py suffix (it is an executable script), so load it by path
 _loader = importlib.machinery.SourceFileLoader("atm_cli", str(REPO / "bin" / "atm"))
 _spec = importlib.util.spec_from_loader("atm_cli", _loader)
 atm_cli = importlib.util.module_from_spec(_spec)
 _loader.exec_module(atm_cli)
+
+
+def write_json(path: Path, obj: object) -> None:
+    """Write a protocol file the way the plugin does (tmp + rename)."""
+    core._atomic_write(path, json.dumps(obj) + "\n")
 
 
 class FakePlugin:
@@ -54,7 +63,7 @@ class FakePlugin:
         obj["seq"] = seq
         if echo:
             obj["echo"] = echo
-        core._atomic_write(self.d / f"resp-{seq:06d}.json", json.dumps(obj) + "\n")
+        write_json(self.d / f"resp-{seq:06d}.json", obj)
 
     def _run(self) -> None:
         state = core.load_state(self.d)
@@ -68,6 +77,13 @@ class FakePlugin:
                 echo = req.get("echo")
                 self.reqs.append(req)
                 (self.d / name).unlink()
+                if seq <= int(state["last_seq"]):
+                    self._respond(
+                        seq,
+                        {"ok": False, "error": "stale_seq", "revision": state["revision"]},
+                        echo,
+                    )
+                    continue
                 if req.get("nonce") != state["nonce"]:
                     self._respond(
                         seq,
@@ -82,7 +98,7 @@ class FakePlugin:
                 state["revision"] += 1
                 state["nonce"] = "f" * 16
                 state["last_seq"] = seq
-                core._atomic_write(self.d / "state.json", json.dumps(state) + "\n")
+                write_json(self.d / "state.json", state)
                 self._respond(
                     seq, {"ok": True, "revision": state["revision"], "nonce": state["nonce"]}, echo
                 )
@@ -100,76 +116,71 @@ class EnvIsolatedTestCase(unittest.TestCase):
         self._saved_cwd = Path.cwd()
         self._tmp = tempfile.TemporaryDirectory(prefix="atm-test.")
         self.root = Path(self._tmp.name)
-        self.state_root = self.root / "runtime"
         self.project = self.root / "project"
-        self.project.mkdir(parents=True)
+        (self.project / ".git").mkdir(parents=True)
         self._env = mock.patch.dict(
             os.environ,
-            {
-                "XDG_RUNTIME_DIR": str(self.state_root),
-                "TMPDIR": "",
-                "XDG_STATE_HOME": "",
-                "ATM_DIR": "",
-            },
+            {"TMPDIR": str(self.root), "TEMP": "", "TMP": "", "ATM_DIR": ""},
         )
         self._env.start()
+        # tempfile caches the temp dir: forget it so TMPDIR is honoured again
+        self._cache = mock.patch.object(tempfile, "tempdir", None)
+        self._cache.start()
+        self.state_root = self.root / "type-with-me"
         self.session_dir = core.session_dir_for(self.project)
         self.session_dir.mkdir(parents=True)
-        core._atomic_write(
+        (self.session_dir / "buffers").mkdir()
+        write_json(
             self.session_dir / "state.json",
-            json.dumps(
-                {
-                    "active": True,
-                    "revision": 0,
-                    "nonce": "a" * 16,
-                    "last_seq": 0,
-                    "mode": "auto",
-                    "caret": [1, 0],
-                }
-            )
-            + "\n",
+            {
+                "active": True,
+                "revision": 0,
+                "nonce": "a" * 16,
+                "last_seq": 0,
+                "mode": "auto",
+                "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
+            },
         )
+        (self.session_dir / "buffers" / "3.txt").write_text("hello live buffer\n", encoding="utf-8")
 
     def tearDown(self) -> None:
+        self._cache.stop()
         self._env.stop()
         os.chdir(self._saved_cwd)
         self._tmp.cleanup()
 
+    def chdir_elsewhere(self) -> Path:
+        """Move to a directory with no session of its own."""
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir(exist_ok=True)
+        os.chdir(elsewhere)
+        return elsewhere
+
 
 class TestPaths(EnvIsolatedTestCase):
     def test_session_dir_matches_formula(self) -> None:
-        import hashlib
+        digest = hashlib.sha256(str(self.project).encode()).hexdigest()[:8]
+        self.assertEqual(core.session_dir_for(self.project), self.state_root / f"project-{digest}")
 
-        expect = (
-            self.state_root
-            / "agent-type-with-me"
-            / hashlib.sha256(str(self.project).encode()).hexdigest()[:12]
-        )
-        self.assertEqual(core.session_dir_for(self.project), expect)
+    def test_session_key_sanitizes_the_name(self) -> None:
+        digest = hashlib.sha256(b"/x/y/my proj (v2)").hexdigest()[:8]
+        self.assertEqual(core.session_key(Path("/x/y/my proj (v2)")), f"my_proj__v2_-{digest}")
 
-    def test_session_dir_stable_and_distinct(self) -> None:
-        self.assertEqual(core.session_dir_for(self.project), core.session_dir_for(self.project))
-        self.assertNotEqual(core.session_dir_for(self.project), core.session_dir_for(self.root))
+    def test_session_key_of_the_filesystem_root(self) -> None:
+        self.assertTrue(core.session_key(Path("/")).startswith("root-"))
 
-    def test_state_root_prefers_runtime_dir(self) -> None:
-        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": "/run/user/1"}):
-            self.assertEqual(core.state_root(), Path("/run/user/1"))
+    def test_project_root_follows_a_git_file(self) -> None:
+        worktree = self.root / "worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: /somewhere/else\n", encoding="utf-8")
+        self.assertEqual(core.project_root(worktree / "src"), worktree)
 
-    def test_state_root_falls_back_to_the_os_tempdir(self) -> None:
-        with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}):
-            self.assertEqual(core.state_root(), Path(tempfile.gettempdir()))
+    def test_project_root_outside_a_repository(self) -> None:
+        plain = self.root / "plain"
+        plain.mkdir()
+        self.assertEqual(core.project_root(plain / "deep"), plain / "deep")
 
-    def test_state_root_honors_tmpdir_via_tempfile(self) -> None:
-        systmp = self.root / "systmp"
-        systmp.mkdir()
-        with (
-            mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": ""}),
-            mock.patch.object(tempfile, "tempdir", None),
-            mock.patch.dict(os.environ, {"TMPDIR": str(systmp)}),
-        ):
-            self.assertEqual(core.state_root(), systmp)
-
-    def test_find_dir_walks_up_from_cwd(self) -> None:
+    def test_find_dir_by_project_from_a_subdirectory(self) -> None:
         child = self.project / "sub" / "dir"
         child.mkdir(parents=True)
         os.chdir(child)
@@ -177,18 +188,36 @@ class TestPaths(EnvIsolatedTestCase):
 
     def test_find_dir_explicit(self) -> None:
         self.assertEqual(core.find_dir(self.session_dir), self.session_dir)
+        with self.assertRaises(core.NoSessionError):
+            core.find_dir(self.root)
 
     def test_find_dir_atm_dir_env(self) -> None:
+        self.chdir_elsewhere()
         with mock.patch.dict(os.environ, {"ATM_DIR": str(self.session_dir)}):
-            os.chdir(self.root / "..")
             self.assertEqual(core.find_dir(None), self.session_dir)
 
-    def test_find_dir_missing_raises_no_session(self) -> None:
-        empty = self.root / "elsewhere"
-        empty.mkdir()
-        os.chdir(empty)
+    def test_find_dir_falls_back_to_the_single_active_session(self) -> None:
+        self.chdir_elsewhere()
+        self.assertEqual(core.find_dir(None), self.session_dir)
+
+    def test_find_dir_refuses_to_guess_between_active_sessions(self) -> None:
+        self.chdir_elsewhere()
+        other = self.state_root / "other-00000000"
+        other.mkdir()
+        write_json(other / "state.json", {"active": True, "nonce": "b" * 16, "revision": 0})
+        with self.assertRaisesRegex(core.NoSessionError, "several sessions"):
+            core.find_dir(None)
+
+    def test_find_dir_ignores_stopped_sessions(self) -> None:
+        self.chdir_elsewhere()
+        state = json.loads((self.session_dir / "state.json").read_text(encoding="utf-8"))
+        state["active"] = False
+        write_json(self.session_dir / "state.json", state)
         with self.assertRaises(core.NoSessionError):
             core.find_dir(None)
+
+    def test_state_root_is_the_temp_dir(self) -> None:
+        self.assertEqual(core.state_root(), self.state_root)
 
     def test_list_sessions(self) -> None:
         sessions = core.list_sessions()
@@ -199,205 +228,289 @@ class TestPaths(EnvIsolatedTestCase):
 
 class TestState(EnvIsolatedTestCase):
     def test_load_state_inactive(self) -> None:
-        core._atomic_write(
-            self.session_dir / "state.json",
-            json.dumps({"active": False, "reason": "nvim_exit"}) + "\n",
-        )
-        with self.assertRaises(core.NoSessionError) as ctx:
+        state = json.loads((self.session_dir / "state.json").read_text(encoding="utf-8"))
+        state["active"] = False
+        state["reason"] = "user_stop"
+        write_json(self.session_dir / "state.json", state)
+        with self.assertRaisesRegex(core.NoSessionError, "user_stop"):
             core.load_state(self.session_dir)
-        self.assertIn("nvim_exit", str(ctx.exception))
 
     def test_load_state_corrupt(self) -> None:
-        (self.session_dir / "state.json").write_text("{oops", encoding="utf-8")
-        with self.assertRaises(core.AtmError):
+        (self.session_dir / "state.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaisesRegex(core.AtmError, "corrupt"):
             core.load_state(self.session_dir)
 
-    def test_read_buffer_missing(self) -> None:
+    def test_resolve_buffer(self) -> None:
+        state = core.load_state(self.session_dir)
+        self.assertEqual(core.resolve_buffer(state, "3"), 3)
+        self.assertEqual(core.resolve_buffer(state, "README.md"), 3)
+        self.assertEqual(core.resolve_buffer(state, "p/README.md"), 3)
+
+    def test_resolve_buffer_ambiguous_and_missing(self) -> None:
+        state = core.load_state(self.session_dir)
+        state["buffers"].append({"nr": 4, "name": "/q/README.md", "bufname": "README.md"})
+        with self.assertRaisesRegex(core.AtmError, "several buffers"):
+            core.resolve_buffer(state, "README.md")
+        with self.assertRaisesRegex(core.AtmError, "no shared buffer"):
+            core.resolve_buffer(state, "nope.md")
+
+    def test_read_buffer(self) -> None:
+        self.assertEqual(core.read_buffer(self.session_dir, 3), "hello live buffer\n")
         with self.assertRaises(core.NoSessionError):
-            core.read_buffer(self.session_dir)
+            core.read_buffer(self.session_dir, 9)
 
 
 class TestSubmit(EnvIsolatedTestCase):
     def test_submit_happy_path(self) -> None:
-        fake = FakePlugin(self.session_dir)
+        plugin = FakePlugin(self.session_dir)
         try:
-            resp = core.submit(self.session_dir, "insert", {"text": "hi "})
-            self.assertTrue(resp["ok"])
-            self.assertEqual(resp["revision"], 1)
-            self.assertEqual(resp["nonce"], "f" * 16)
-            req = fake.reqs[0]
-            self.assertEqual(req["op"], "insert")
-            self.assertEqual(req["args"], {"text": "hi "})
-            self.assertEqual(req["nonce"], "a" * 16)
-            self.assertEqual(req["seq"], 1)
+            resp = core.submit(self.session_dir, "type", {"text": "x "})
         finally:
-            fake.close()
+            plugin.close()
+        self.assertTrue(resp["ok"])
+        req = plugin.reqs[0]
+        self.assertEqual(req["op"], "type")
+        self.assertEqual(req["args"], {"text": "x "})
+        self.assertEqual(req["nonce"], "a" * 16)
+        self.assertEqual(req["echo"], resp["echo"])
+        self.assertFalse((self.session_dir / "resp-000001.json").exists())
 
     def test_submit_stale_nonce_fails_fast_without_writing(self) -> None:
-        fake = FakePlugin(self.session_dir)
+        plugin = FakePlugin(self.session_dir)
         try:
-            with self.assertRaises(core.AtmError) as ctx:
-                core.submit(self.session_dir, "insert", {"text": "x"}, expect={"nonce": "b" * 16})
-            self.assertIn("stale_nonce", str(ctx.exception))
-            self.assertEqual(fake.reqs, [])
+            with self.assertRaisesRegex(core.AtmError, "stale_nonce"):
+                core.submit(self.session_dir, "type", {"text": "x "}, expect={"nonce": "0" * 16})
         finally:
-            fake.close()
+            plugin.close()
+        self.assertEqual(plugin.reqs, [])
 
     def test_plugin_side_rejects_stale_nonce(self) -> None:
-        fake = FakePlugin(self.session_dir)  # thread has loaded the old nonce now
+        plugin = FakePlugin(self.session_dir)
         try:
-            # a "human edit" lands behind the agent's back: new nonce in state.json
+            resp = core.submit(self.session_dir, "type", {"text": "x "}, expect={"seq": 1})
             state = core.load_state(self.session_dir)
             core._atomic_write(
-                self.session_dir / "state.json",
-                json.dumps({**state, "revision": 1, "nonce": "c" * 16}) + "\n",
+                self.session_dir / "req-000002.json",
+                json.dumps({"seq": 2, "nonce": "0" * 16, "op": "type", "args": {}, "echo": "e"}),
             )
-            with self.assertRaises(core.AtmError) as ctx:
-                core.type_text(self.session_dir, "x", timeout=3)
-            self.assertIn("stale_nonce", str(ctx.exception))
+            deadline = time.monotonic() + 5
+            while (
+                not (self.session_dir / "resp-000002.json").is_file()
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
         finally:
-            fake.close()
+            plugin.close()
+        self.assertTrue(resp["ok"])
+        stale = json.loads((self.session_dir / "resp-000002.json").read_text(encoding="utf-8"))
+        self.assertEqual(stale["error"], "stale_nonce")
+        self.assertEqual(state["last_seq"], 1)
 
-    def test_submit_rejected_response(self) -> None:
-        fake = FakePlugin(self.session_dir, reject_next="too_large")
+    def test_rejected_response_raises(self) -> None:
+        plugin = FakePlugin(self.session_dir, reject_next="stale_text")
         try:
-            with self.assertRaises(core.AtmError) as ctx:
-                core.type_text(self.session_dir, "x" * 300, timeout=3)
-            self.assertIn("too_large", str(ctx.exception))
+            with self.assertRaisesRegex(core.AtmError, "stale_text"):
+                core.type_text(self.session_dir, "x ")
         finally:
-            fake.close()
+            plugin.close()
 
     def test_submit_timeout(self) -> None:
         with self.assertRaises(core.SubmitTimeoutError):
-            core.submit(self.session_dir, "insert", {"text": "x"}, timeout=0.2)
+            core.submit(self.session_dir, "type", {"text": "x "}, timeout=0.1)
 
-    def test_type_text_empty(self) -> None:
-        with self.assertRaises(core.AtmError):
-            core.type_text(self.session_dir, "", timeout=0.1)
+    def test_replayed_seq_is_refused_by_the_plugin(self) -> None:
+        plugin = FakePlugin(self.session_dir)
+        try:
+            core.submit(self.session_dir, "type", {"text": "x "}, expect={"seq": 1})
+            resp = core.submit(self.session_dir, "type", {"text": "y "}, expect={"seq": 1})
+        finally:
+            plugin.close()
+        self.assertFalse(resp["ok"])
+        self.assertEqual(resp["error"], "stale_seq")
 
 
-class TestNotifications(EnvIsolatedTestCase):
-    def test_notifications_and_watch(self) -> None:
-        path = self.session_dir / "notifications.jsonl"
-        path.write_text(
-            json.dumps({"n": 1, "kind": "session_start"})
-            + "\n"
-            + json.dumps({"n": 2, "kind": "human_edit", "revision": 1})
-            + "\n",
-            encoding="utf-8",
+class TestWrites(EnvIsolatedTestCase):
+    def _record(self, call: Callable[[], object]) -> list[dict[str, Any]]:
+        plugin = FakePlugin(self.session_dir)
+        try:
+            call()
+        finally:
+            plugin.close()
+        return plugin.reqs
+
+    def test_push(self) -> None:
+        reqs = self._record(lambda: core.push(self.session_dir, "old", "new", where={"buf": 3}))
+        self.assertEqual(reqs[0]["op"], "push")
+        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
+
+    def test_push_scoped_to_a_request(self) -> None:
+        reqs = self._record(lambda: core.push(self.session_dir, "old", "", where={"request": 7}))
+        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "", "request": 7})
+
+    def test_push_without_expect_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_expect"):
+            core.push(self.session_dir, "", "new")
+
+    def test_type_and_scratch(self) -> None:
+        reqs = self._record(
+            lambda: [
+                core.type_text(self.session_dir, "more "),
+                core.scratch(self.session_dir, "answer", style="split"),
+            ]
         )
+        self.assertEqual(reqs[0]["args"], {"text": "more "})
+        self.assertEqual(reqs[1]["op"], "scratch")
+        self.assertEqual(reqs[1]["args"], {"text": "answer", "style": "split"})
+
+    def test_empty_type_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_text"):
+            core.type_text(self.session_dir, "")
+
+
+class TestFeed(EnvIsolatedTestCase):
+    def test_requests_reads_open_ones_by_default(self) -> None:
+        write_json(
+            self.session_dir / "requests.json",
+            [{"id": 1, "prompt": "a", "open": False}, {"id": 2, "prompt": "b", "open": True}],
+        )
+        self.assertEqual([r["id"] for r in core.requests(self.session_dir)], [2])
+        self.assertEqual(len(core.requests(self.session_dir, include_closed=True)), 2)
+        self.assertEqual(core.requests(self.root), [])
+
+    def _note(self, n: int) -> None:
+        with (self.session_dir / "notifications.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"n": n, "kind": "human_edit"}) + "\n")
+
+    def test_wait_returns_the_next_event(self) -> None:
+        self._note(1)
+        timer = threading.Timer(0.15, self._note, args=(2,))
+        timer.start()
+        try:
+            self.assertEqual(core.wait(self.session_dir, 1)["n"], 2)
+        finally:
+            timer.cancel()
         self.assertEqual(core.notification_count(self.session_dir), 2)
-        got = core.notifications(self.session_dir, after=1)
-        self.assertEqual(len(got), 1)
-        self.assertEqual(got[0]["kind"], "human_edit")
 
-    def test_watch_times_out_when_nothing_new(self) -> None:
-        (self.session_dir / "notifications.jsonl").write_text(
-            json.dumps({"n": 1, "kind": "session_start"}) + "\n", encoding="utf-8"
-        )
+    def test_wait_times_out_when_nothing_new(self) -> None:
         with self.assertRaises(core.SubmitTimeoutError):
-            core.watch(self.session_dir, after=1, timeout=0.2)
-
-    def test_watch_returns_new_notification(self) -> None:
-        path = self.session_dir / "notifications.jsonl"
-        path.write_text(json.dumps({"n": 1, "kind": "session_start"}) + "\n", encoding="utf-8")
-
-        def _add() -> None:
-            time.sleep(0.15)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"n": 2, "kind": "human_edit"}) + "\n")
-
-        threading.Thread(target=_add).start()
-        note = core.watch(self.session_dir, after=1, timeout=5)
-        self.assertEqual(note["kind"], "human_edit")
-
-    def test_wait_revision(self) -> None:
-        self.assertEqual(core.wait_revision(self.session_dir, 0, timeout=1)["revision"], 0)
-        with self.assertRaises(core.SubmitTimeoutError):
-            core.wait_revision(self.session_dir, 5, timeout=0.2)
+            core.wait(self.session_dir, 0, timeout=0.1)
 
 
 class TestCli(EnvIsolatedTestCase):
     def _run(self, argv: list[str]) -> tuple[int, str]:
         out = io.StringIO()
-        with redirect_stdout(out):
-            rc = atm_cli.main(argv)
-        return rc, out.getvalue()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            code = atm_cli.main(argv)
+        return code, out.getvalue()
 
-    def test_parser_rejects_unknown_op(self) -> None:
+    def test_parser(self) -> None:
+        args = atm_cli.build_parser().parse_args(["push", "--expect", "a", "--text", "b"])
+        self.assertEqual((args.expect, args.text), ("a", "b"))
         parser = atm_cli.build_parser()
         with self.assertRaises(SystemExit):
-            parser.parse_args(["submit", "bogus"])
+            parser.parse_args(["push", "--text", "b"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["push", "--expect", "a", "--expect-file", "f"])
 
-    def test_status_json(self) -> None:
-        rc, out = self._run(["status", "--dir", str(self.session_dir), "--json"])
-        self.assertEqual(rc, 0)
-        state = json.loads(out)
-        self.assertTrue(state["active"])
-        self.assertEqual(state["nonce"], "a" * 16)
+    def test_status_and_buffers(self) -> None:
+        os.chdir(self.project)
+        code, out = self._run(["status", "--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["buffers"][0]["nr"], 3)
+        code, out = self._run(["status"])
+        self.assertIn("[3] /p/README.md", out)
+        self.assertIn("(nothing typed yet)", out)
+        code, out = self._run(["buffers"])
+        self.assertEqual(out.splitlines(), ["[3] /p/README.md"])
 
-    def test_status_pretty_mentions_nonce(self) -> None:
-        rc, out = self._run(["status", "--dir", str(self.session_dir)])
-        self.assertEqual(rc, 0)
-        self.assertIn("a" * 16, out)
-        self.assertIn("revision", out)
-        self.assertIn("(none yet", out)
+    def test_cat(self) -> None:
+        code, out = self._run(["cat", "--dir", str(self.session_dir)])
+        self.assertEqual(code, 0)
+        self.assertIn("=== buffer 3: /p/README.md ===\nhello live buffer\n\n", out)
+        code, out = self._run(["cat", "README.md", "--dir", str(self.session_dir)])
+        self.assertEqual((code, out), (0, "hello live buffer\n"))
+        code, out = self._run(["cat", "--dir", str(self.session_dir)])
+        self.assertTrue(out.endswith("hello live buffer\n\n"), out)
+        code, _ = self._run(["cat", "nope", "--dir", str(self.session_dir)])
+        self.assertEqual(code, 1)
 
-    def test_status_pretty_shows_selection(self) -> None:
-        state = core.load_state(self.session_dir)
-        state["selection"] = [13, 0, 13, 21]
-        core._atomic_write(self.session_dir / "state.json", json.dumps(state) + "\n")
-        rc, out = self._run(["status", "--dir", str(self.session_dir)])
-        self.assertEqual(rc, 0)
-        self.assertIn("13,0 -> 13,21", out)
+    def test_requests(self) -> None:
+        write_json(
+            self.session_dir / "requests.json", [{"id": 1, "prompt": "tighten", "open": True}]
+        )
+        code, out = self._run(["requests", "--dir", str(self.session_dir)])
+        self.assertEqual(json.loads(out)["prompt"], "tighten")
+        (self.session_dir / "requests.json").unlink()
+        code, out = self._run(["requests", "--dir", str(self.session_dir)])
+        self.assertEqual((code, out), (0, ""))
 
-    def test_type_via_cli_with_fake_plugin(self) -> None:
-        fake = FakePlugin(self.session_dir)
+    def test_push_from_files(self) -> None:
+        expect_file, text_file = self.root / "e.txt", self.root / "t.txt"
+        expect_file.write_text("old", encoding="utf-8")
+        text_file.write_text("new", encoding="utf-8")
+        plugin = FakePlugin(self.session_dir)
         try:
-            rc, out = self._run(["type", "hello", "--dir", str(self.session_dir)])
-            self.assertEqual(rc, 0)
-            self.assertIn('"ok": true', out)
+            code, out = self._run(
+                [
+                    "push",
+                    "--expect-file",
+                    str(expect_file),
+                    "--text-file",
+                    str(text_file),
+                    "--buffer",
+                    "README.md",
+                    "--dir",
+                    str(self.session_dir),
+                ]
+            )
         finally:
-            fake.close()
+            plugin.close()
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(plugin.reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
 
-    def test_type_rejected_exit_code(self) -> None:
-        fake = FakePlugin(self.session_dir, reject_next="stale_nonce")
+    def test_push_rejection_exit_code(self) -> None:
+        plugin = FakePlugin(self.session_dir, reject_next="ambiguous_text")
         try:
-            rc, _ = self._run(["type", "hello", "--dir", str(self.session_dir)])
-            self.assertEqual(rc, core.AtmError.exit_code)
+            code, out = self._run(
+                ["push", "--expect", "a", "--text", "b", "--dir", str(self.session_dir)]
+            )
         finally:
-            fake.close()
+            plugin.close()
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+
+    def test_wait(self) -> None:
+        with (self.session_dir / "notifications.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"n": 1, "kind": "session_start"}) + "\n")
+        code, out = self._run(["wait", "--after", "0", "--dir", str(self.session_dir)])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["kind"], "session_start")
+        code, _ = self._run(["wait", "--timeout", "0.1", "--dir", str(self.session_dir)])
+        self.assertEqual(code, 2)
 
     def test_no_session_exit_code(self) -> None:
-        empty = self.root / "nowhere"
-        empty.mkdir()
-        rc, _ = self._run(["status", "--dir", str(empty)])
-        self.assertEqual(rc, core.NoSessionError.exit_code)
+        state = json.loads((self.session_dir / "state.json").read_text(encoding="utf-8"))
+        state["active"] = False
+        write_json(self.session_dir / "state.json", state)
+        self.chdir_elsewhere()
+        code, _ = self._run(["status"])
+        self.assertEqual(code, 3)
+        code, _ = self._run(["sessions"])
+        self.assertEqual(code, 0)
 
-    def test_state_dir_command(self) -> None:
-        rc, out = self._run(["state-dir", "--for", str(self.project)])
-        self.assertEqual(rc, 0)
-        self.assertEqual(Path(out.strip()), self.session_dir)
-
-    def test_sessions_command(self) -> None:
-        rc, out = self._run(["sessions"])
-        self.assertEqual(rc, 0)
-        self.assertIn(str(self.session_dir), out)
-
-    def test_cat_command(self) -> None:
-        (self.session_dir / "buffer.txt").write_text("live buffer\n", encoding="utf-8")
-        rc, out = self._run(["cat", "--dir", str(self.session_dir)])
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "live buffer\n")
+    def test_state_dir(self) -> None:
+        code, out = self._run(["state-dir", "--for", str(self.project / "src")])
+        self.assertEqual((code, Path(out.strip())), (0, self.session_dir))
 
 
-class TestMcpServer(unittest.TestCase):
-    """bin/atm-mcp speaks line-delimited JSON-RPC over stdio."""
+class TestMcp(unittest.TestCase):
+    """`atm mcp` speaks line-delimited JSON-RPC over stdio, one tool per command."""
 
     def _serve(self, lines: list[str], env_dir: Path) -> str:
         payload = "\n".join(lines) + "\n"
         proc = subprocess.run(
-            [sys.executable, str(REPO / "bin" / "atm-mcp")],
+            [sys.executable, str(REPO / "bin" / "atm"), "mcp"],
             input=payload,
             capture_output=True,
             text=True,
@@ -408,73 +521,109 @@ class TestMcpServer(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
-    def test_handshake_and_tools(self) -> None:
+    @staticmethod
+    def _call(i: int, name: str, arguments: dict[str, Any]) -> str:
+        return json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+
+    def test_handshake_lists_every_command(self) -> None:
         out = self._serve(
             [
                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
                 json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
                 json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
                 json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+                json.dumps({"jsonrpc": "2.0", "id": 4, "method": "bogus/method"}),
             ],
             env_dir=Path("/nonexistent-but-fine-for-listing"),
         )
         replies = [json.loads(line) for line in out.splitlines() if line.strip()]
         by_id = {r["id"]: r for r in replies}
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-type-with-me")
-        tool_names = {t["name"] for t in by_id[2]["result"]["tools"]}
-        self.assertEqual(
-            tool_names, {"atm_status", "atm_cat", "atm_type", "atm_submit", "atm_watch"}
-        )
+        self.assertIn("atm_push", by_id[1]["result"]["instructions"])
+        self.assertEqual(set(mcp.TOOL_COMMANDS), {t["name"] for t in by_id[2]["result"]["tools"]})
         self.assertEqual(by_id[3]["result"], {})
+        self.assertEqual(by_id[4]["error"]["code"], -32601)
 
-    def test_status_tool_and_failed_tool_call(self) -> None:
+    def test_build_argv_mirrors_the_cli(self) -> None:
+        argv = mcp.build_argv(
+            "atm_push", {"expect": "a", "text": "b", "buffer": "3", "request": 7, "timeout": 4}
+        )
+        self.assertEqual(
+            argv,
+            [
+                "push",
+                "--buffer",
+                "3",
+                "--expect",
+                "a",
+                "--text",
+                "b",
+                "--request",
+                "7",
+                "--timeout",
+                "4",
+            ],
+        )
+        self.assertEqual(mcp.build_argv("atm_status", {}), ["status", "--json"])
+        self.assertEqual(mcp.build_argv("atm_cat", {"buffer": "x"}), ["cat", "x"])
+        self.assertEqual(mcp.build_argv("atm_requests", {"all": True}), ["requests", "--all"])
+        with self.assertRaises(KeyError):
+            mcp.build_argv("atm_nope", {})
+
+    def test_tools_drive_a_session(self) -> None:
         with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:
             d = Path(tmp)
-            core._atomic_write(
+            (d / "buffers").mkdir()
+            write_json(
                 d / "state.json",
-                json.dumps({"active": True, "revision": 0, "nonce": "a" * 16, "last_seq": 0})
-                + "\n",
+                {
+                    "active": True,
+                    "revision": 0,
+                    "nonce": "a" * 16,
+                    "last_seq": 0,
+                    "mode": "auto",
+                    "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
+                },
             )
-            core._atomic_write(d / "buffer.txt", "hello live buffer\n")
-            out = self._serve(
-                [
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "method": "tools/call",
-                            "params": {"name": "atm_status", "arguments": {}},
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 2,
-                            "method": "tools/call",
-                            "params": {"name": "atm_cat", "arguments": {}},
-                        }
-                    ),
-                    json.dumps(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": 3,
-                            "method": "tools/call",
-                            "params": {
-                                "name": "atm_type",
-                                "arguments": {"text": "x ", "timeout": 0.3},
-                            },
-                        }
-                    ),
-                ],
-                env_dir=d,
-            )
-        replies = [json.loads(line) for line in out.splitlines() if line.strip()]
-        by_id = {r["id"]: r for r in replies}
-        self.assertIn("nonce", by_id[1]["result"]["content"][0]["text"])
-        self.assertIn("hello live buffer", by_id[2]["result"]["content"][0]["text"])
-        # no plugin running: atm_type fails -> isError (the "failed tool call")
-        self.assertTrue(by_id[3]["result"].get("isError"))
-        self.assertIn("no response", by_id[3]["result"]["content"][0]["text"])
+            (d / "buffers" / "3.txt").write_text("hello live buffer", encoding="utf-8")
+            plugin = FakePlugin(d)
+            try:
+                out = self._serve(
+                    [
+                        self._call(1, "atm_status", {}),
+                        self._call(2, "atm_push", {"expect": "hello", "text": "goodbye"}),
+                        self._call(3, "atm_cat", {"buffer": "3"}),
+                    ],
+                    env_dir=d,
+                )
+            finally:
+                plugin.close()
+        replies = {json.loads(line)["id"]: json.loads(line) for line in out.splitlines()}
+        self.assertTrue(json.loads(replies[1]["result"]["content"][0]["text"])["active"])
+        self.assertNotIn("isError", replies[2]["result"])
+        self.assertEqual(plugin.reqs[0]["args"], {"expect": "hello", "text": "goodbye"})
+        self.assertIn("hello live buffer", replies[3]["result"]["content"][0]["text"])
+
+    def test_failed_write_is_a_tool_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:
+            d = Path(tmp)
+            write_json(d / "state.json", {"active": False, "reason": "user_stop"})
+            out = self._serve([self._call(1, "atm_push", {"expect": "a", "text": "b"})], env_dir=d)
+        reply = json.loads(out.splitlines()[0])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("not active", reply["result"]["content"][0]["text"])
+
+    def test_unknown_tool_is_a_tool_error(self) -> None:
+        out = self._serve([self._call(1, "atm_nope", {})], env_dir=Path("/nonexistent"))
+        reply = json.loads(out.splitlines()[0])
+        self.assertTrue(reply["result"]["isError"])
 
 
 if __name__ == "__main__":

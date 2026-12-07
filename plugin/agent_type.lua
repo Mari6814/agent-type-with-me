@@ -14,8 +14,8 @@ local function complete_mode(arg_lead)
   return matches
 end
 
--- :AgentTypeStart [auto|review] — make the current buffer available for
--- collaboration. Default mode is review: every agent edit is prompted.
+-- :AgentTypeStart [auto|review] — share every normal buffer of this nvim for
+-- collaboration. Default mode is review: every agent write is prompted.
 vim.api.nvim_create_user_command("AgentTypeStart", function(opts)
   local mode = vim.trim(opts.args or ""):lower()
   if mode == "" then
@@ -29,17 +29,16 @@ vim.api.nvim_create_user_command("AgentTypeStart", function(opts)
 end, {
   nargs = "?",
   complete = complete_mode,
-  desc = "Start agent-type collaboration on this buffer (review|auto)",
+  desc = "Start agent-type collaboration on all buffers (review|auto)",
 })
 
--- Stop the session. If the agent has a declared working section, stopping
--- reverts it to its pre-edit snapshot and the agent's next call fails with
--- session_stopped. Use :AgentTypeStop! to keep the agent's edits.
+-- Stop the session. A write still being typed is put back; use
+-- :AgentTypeStop! to leave what was typed so far.
 vim.api.nvim_create_user_command("AgentTypeStop", function(opts)
   require("agent_type").stop(nil, { restore = not opts.bang })
 end, {
   bang = true,
-  desc = "Stop the session; reverts the agent's working section (! keeps its edits)",
+  desc = "Stop the session; undoes the write in progress (! keeps it)",
 })
 
 vim.api.nvim_create_user_command("AgentTypeMode", function(opts)
@@ -76,15 +75,14 @@ end, {
   desc = "Answer the pending review edit: y|n|a|q",
 })
 
--- Send a request about the MARKED text (last visual selection) without
--- touching the buffer: the prompt, the selection and the marked content go
--- straight to the agent's feed.
+-- :AgentTypeAsk [prompt] — send a request to the agent without touching the
+-- buffer. It carries the marked text, or the cursor line when nothing is
+-- marked. Typing an `agent:` line into a buffer works the same way.
 vim.api.nvim_create_user_command("AgentTypeAsk", function(opts)
-  local prompt = vim.trim(opts.args or "")
-  require("agent_type").ask(prompt)
+  require("agent_type").ask(vim.trim(opts.args or ""))
 end, {
-  nargs = "+",
-  desc = "Ask the agent to do something with the marked text (no comment inserted)",
+  nargs = "*",
+  desc = "Ask the agent about the marked text (or the cursor line)",
 })
 
 -- Toggle an optional debug side panel: what the agent sends and what nvim
