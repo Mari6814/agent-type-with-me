@@ -339,32 +339,160 @@ class TestWrites(EnvIsolatedTestCase):
         return plugin.reqs
 
     def test_push(self) -> None:
-        reqs = self._record(lambda: core.push(self.session_dir, "old", "new", where={"buf": 3}))
+        reqs = self._record(lambda: core.push(self.session_dir, "old", "new", extra={"buf": 3}))
         self.assertEqual(reqs[0]["op"], "push")
         self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
 
     def test_push_scoped_to_a_request(self) -> None:
-        reqs = self._record(lambda: core.push(self.session_dir, "old", "", where={"request": 7}))
+        reqs = self._record(lambda: core.push(self.session_dir, "old", "", extra={"request": 7}))
         self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "", "request": 7})
+
+    def test_push_with_note(self) -> None:
+        reqs = self._record(
+            lambda: core.push(self.session_dir, "old", "new", extra={"note": "tightening"})
+        )
+        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "note": "tightening"})
 
     def test_push_without_expect_is_refused_client_side(self) -> None:
         with self.assertRaisesRegex(core.AtmError, "bad_arg_expect"):
             core.push(self.session_dir, "", "new")
 
-    def test_type_and_scratch(self) -> None:
+    def test_type_with_note(self) -> None:
+        reqs = self._record(lambda: core.type_text(self.session_dir, "more ", note="continuing"))
+        self.assertEqual(reqs[0]["args"], {"text": "more ", "note": "continuing"})
+
+    def test_handled_one_and_all(self) -> None:
         reqs = self._record(
             lambda: [
-                core.type_text(self.session_dir, "more "),
-                core.scratch(self.session_dir, "answer", style="split"),
+                core.handled(self.session_dir, change=5),
+                core.handled(self.session_dir, mark_all=True, note="seen"),
             ]
         )
-        self.assertEqual(reqs[0]["args"], {"text": "more "})
-        self.assertEqual(reqs[1]["op"], "scratch")
-        self.assertEqual(reqs[1]["args"], {"text": "answer", "style": "split"})
+        self.assertEqual(reqs[0]["op"], "handled")
+        self.assertEqual(reqs[0]["args"], {"id": 5})
+        self.assertEqual(reqs[1]["args"], {"all": True, "note": "seen"})
+
+    def test_handled_rejection_raises(self) -> None:
+        plugin = FakePlugin(self.session_dir, reject_next="no_such_change")
+        try:
+            with self.assertRaisesRegex(core.AtmError, "no_such_change"):
+                core.handled(self.session_dir, change=9)
+        finally:
+            plugin.close()
 
     def test_empty_type_is_refused_client_side(self) -> None:
         with self.assertRaisesRegex(core.AtmError, "bad_arg_text"):
             core.type_text(self.session_dir, "")
+
+
+class TestChanges(EnvIsolatedTestCase):
+    def test_changes_reads_open_ones_by_default(self) -> None:
+        write_json(
+            self.session_dir / "changes.json",
+            [
+                {"id": 1, "text": "old note", "open": False},
+                {"id": 2, "text": "tighten this", "open": True},
+            ],
+        )
+        self.assertEqual([c["id"] for c in core.changes(self.session_dir)], [2])
+        self.assertEqual(len(core.changes(self.session_dir, include_closed=True)), 2)
+        self.assertEqual(core.changes(self.root), [])
+
+    def test_changes_tolerates_an_empty_object_file(self) -> None:
+        (self.session_dir / "changes.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(core.changes(self.session_dir), [])
+
+    def test_changes_without_file(self) -> None:
+        self.assertEqual(core.changes(self.session_dir), [])
+
+
+class TestInstallMcp(unittest.TestCase):
+    """install_mcp wires opencode and claude into a project root, idempotently."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="atm-install.")
+        self.root = Path(self._tmp.name) / "proj"
+        self.root.mkdir()
+        self.binary = REPO / "bin" / "atm"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_fresh_root_gets_all_three_configs(self) -> None:
+        summary = core.install_mcp(self.root, self.binary)
+        self.assertEqual(summary["root"], str(self.root))
+        self.assertEqual(summary["harness"], "all")
+        self.assertEqual(
+            summary["files"], [".mcp.json", ".claude/settings.json", ".opencode/opencode.json"]
+        )
+        mcp_json = json.loads((self.root / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            mcp_json["mcpServers"][core.SERVER_NAME],
+            {"type": "stdio", "command": str(self.binary), "args": ["mcp"]},
+        )
+        oc = json.loads((self.root / ".opencode" / "opencode.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            oc["mcp"]["servers"][core.SERVER_NAME],
+            {"type": "local", "command": [str(self.binary), "mcp"], "protocol": "legacy"},
+        )
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertIn(f"mcp__{core.SERVER_NAME}", settings["permissions"]["allow"])
+
+    def test_existing_servers_and_settings_are_preserved(self) -> None:
+        (self.root / ".claude").mkdir()
+        write_json(
+            self.root / ".mcp.json",
+            {"mcpServers": {"other": {"command": "other-server"}}},
+        )
+        write_json(
+            self.root / ".claude" / "settings.json",
+            {"permissions": {"allow": ["Bash(ls:*)"]}, "extra": True},
+        )
+        core.install_mcp(self.root, self.binary)
+        mcp_json = json.loads((self.root / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertIn("other", mcp_json["mcpServers"])
+        self.assertIn(core.SERVER_NAME, mcp_json["mcpServers"])
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertIn("Bash(ls:*)", settings["permissions"]["allow"])
+        self.assertTrue(settings["extra"])
+
+    def test_idempotent_and_root_opencode_json_untouched(self) -> None:
+        root_config = {"$schema": "https://opencode.ai/config.json", "model": "x"}
+        write_json(self.root / "opencode.json", root_config)
+        core.install_mcp(self.root, self.binary)
+        oc_path = self.root / ".opencode" / "opencode.json"
+        before = oc_path.read_text(encoding="utf-8")
+        core.install_mcp(self.root, self.binary)
+        self.assertEqual(oc_path.read_text(encoding="utf-8"), before)
+        # the hand-written root config keeps its own keys, untouched
+        self.assertEqual(
+            json.loads((self.root / "opencode.json").read_text(encoding="utf-8")), root_config
+        )
+        # running twice did not duplicate the claude allow rule
+        settings = json.loads((self.root / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(settings["permissions"]["allow"].count(f"mcp__{core.SERVER_NAME}"), 1)
+
+    def test_missing_binary_is_an_error(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "agent CLI not found"):
+            core.install_mcp(self.root, self.root / "nope")
+
+    def test_harness_claude_only_wires_claude(self) -> None:
+        summary = core.install_mcp(self.root, self.binary, harness="claude")
+        self.assertEqual(summary["harness"], "claude")
+        self.assertTrue((self.root / ".mcp.json").is_file())
+        self.assertTrue((self.root / ".claude" / "settings.json").is_file())
+        self.assertFalse((self.root / ".opencode").exists())
+
+    def test_harness_opencode_only_wires_opencode(self) -> None:
+        summary = core.install_mcp(self.root, self.binary, harness="opencode")
+        self.assertEqual(summary["harness"], "opencode")
+        self.assertTrue((self.root / ".opencode" / "opencode.json").is_file())
+        self.assertFalse((self.root / ".mcp.json").exists())
+        self.assertFalse((self.root / ".claude").exists())
+
+    def test_unknown_harness_is_refused(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "unknown harness"):
+            core.install_mcp(self.root, self.binary, harness="vscode")
 
 
 class TestFeed(EnvIsolatedTestCase):
@@ -443,6 +571,72 @@ class TestCli(EnvIsolatedTestCase):
         (self.session_dir / "requests.json").unlink()
         code, out = self._run(["requests", "--dir", str(self.session_dir)])
         self.assertEqual((code, out), (0, ""))
+
+    def test_changes(self) -> None:
+        write_json(
+            self.session_dir / "changes.json",
+            [{"id": 2, "text": "tighten this", "open": True}],
+        )
+        code, out = self._run(["changes", "--dir", str(self.session_dir)])
+        self.assertEqual((code, json.loads(out)["text"]), (0, "tighten this"))
+        code, out = self._run(["changes", "--all", "--dir", str(self.session_dir)])
+        self.assertEqual(json.loads(out)["open"], True)
+        (self.session_dir / "changes.json").unlink()
+        code, out = self._run(["changes", "--dir", str(self.session_dir)])
+        self.assertEqual((code, out), (0, ""))
+
+    def test_handled_parser(self) -> None:
+        parser = atm_cli.build_parser()
+        self.assertEqual(parser.parse_args(["handled", "--id", "3"]).id, 3)
+        self.assertTrue(parser.parse_args(["handled", "--all"]).all)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["handled"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["handled", "--id", "3", "--all"])
+
+    def test_handled_cli(self) -> None:
+        plugin = FakePlugin(self.session_dir)
+        try:
+            code, out = self._run(
+                ["handled", "--id", "2", "--note", "done", "--dir", str(self.session_dir)]
+            )
+        finally:
+            plugin.close()
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(out)["ok"])
+        self.assertEqual(plugin.reqs[0]["op"], "handled")
+        self.assertEqual(plugin.reqs[0]["args"], {"id": 2, "note": "done"})
+
+    def test_install_mcp_cli(self) -> None:
+        root = self.root / "wirerepo"
+        root.mkdir()
+        code, out = self._run(["install-mcp", "--root", str(root)])
+        self.assertEqual(code, 0)
+        summary = json.loads(out)
+        self.assertEqual(summary["root"], str(root))
+        self.assertEqual(summary["harness"], "all")
+        self.assertTrue((root / ".mcp.json").is_file())
+        self.assertTrue((root / ".opencode" / "opencode.json").is_file())
+        self.assertTrue((root / ".claude" / "settings.json").is_file())
+
+    def test_install_mcp_harness_choice(self) -> None:
+        root = self.root / "harnessrepo"
+        root.mkdir()
+        code, _ = self._run(["install-mcp", "--root", str(root), "--harness", "claude"])
+        self.assertEqual(code, 0)
+        self.assertTrue((root / ".mcp.json").is_file())
+        self.assertFalse((root / ".opencode").exists())
+        parser = atm_cli.build_parser()
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["install-mcp", "--harness", "vscode"])
+
+    def test_install_mcp_defaults_to_this_projects_git_root(self) -> None:
+        sub = self.project / "sub" / "dir"
+        sub.mkdir(parents=True)
+        os.chdir(sub)
+        code, out = self._run(["install-mcp"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["root"], str(self.project))
 
     def test_push_from_files(self) -> None:
         expect_file, text_file = self.root / "e.txt", self.root / "t.txt"
@@ -545,15 +739,26 @@ class TestMcp(unittest.TestCase):
         )
         replies = [json.loads(line) for line in out.splitlines() if line.strip()]
         by_id = {r["id"]: r for r in replies}
+        instructions = by_id[1]["result"]["instructions"]
         self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "agent-type-with-me")
-        self.assertIn("atm_push", by_id[1]["result"]["instructions"])
-        self.assertEqual(set(mcp.TOOL_COMMANDS), {t["name"] for t in by_id[2]["result"]["tools"]})
+        # the server teaches the agent to listen and judge, not just to write
+        self.assertIn("Listen first, act second", instructions)
+        self.assertIn("atm_wait", instructions)
+        self.assertIn("atm_changes", instructions)
+        self.assertIn("atm_handled", instructions)
+        self.assertIn("atm_push", instructions)
+        tools = by_id[2]["result"]["tools"]
+        self.assertEqual(set(mcp.TOOL_COMMANDS), {t["name"] for t in tools})
+        self.assertIn("atm_changes", {t["name"] for t in tools})
+        self.assertIn("atm_handled", {t["name"] for t in tools})
+        self.assertNotIn("atm_scratch", {t["name"] for t in tools})
         self.assertEqual(by_id[3]["result"], {})
         self.assertEqual(by_id[4]["error"]["code"], -32601)
 
     def test_build_argv_mirrors_the_cli(self) -> None:
         argv = mcp.build_argv(
-            "atm_push", {"expect": "a", "text": "b", "buffer": "3", "request": 7, "timeout": 4}
+            "atm_push",
+            {"expect": "a", "text": "b", "buffer": "3", "request": 7, "note": "why", "timeout": 4},
         )
         self.assertEqual(
             argv,
@@ -565,6 +770,8 @@ class TestMcp(unittest.TestCase):
                 "a",
                 "--text",
                 "b",
+                "--note",
+                "why",
                 "--request",
                 "7",
                 "--timeout",
@@ -574,6 +781,14 @@ class TestMcp(unittest.TestCase):
         self.assertEqual(mcp.build_argv("atm_status", {}), ["status", "--json"])
         self.assertEqual(mcp.build_argv("atm_cat", {"buffer": "x"}), ["cat", "x"])
         self.assertEqual(mcp.build_argv("atm_requests", {"all": True}), ["requests", "--all"])
+        self.assertEqual(mcp.build_argv("atm_changes", {"all": True}), ["changes", "--all"])
+        self.assertEqual(mcp.build_argv("atm_changes", {}), ["changes"])
+        self.assertEqual(mcp.build_argv("atm_handled", {"id": 5}), ["handled", "--id", "5"])
+        self.assertEqual(mcp.build_argv("atm_handled", {"all": True}), ["handled", "--all"])
+        self.assertEqual(
+            mcp.build_argv("atm_handled", {"id": 5, "note": "seen"}),
+            ["handled", "--id", "5", "--note", "seen"],
+        )
         with self.assertRaises(KeyError):
             mcp.build_argv("atm_nope", {})
 
@@ -593,13 +808,16 @@ class TestMcp(unittest.TestCase):
                 },
             )
             (d / "buffers" / "3.txt").write_text("hello live buffer", encoding="utf-8")
+            write_json(d / "changes.json", [{"id": 2, "text": "tighten this", "open": True}])
             plugin = FakePlugin(d)
             try:
                 out = self._serve(
                     [
                         self._call(1, "atm_status", {}),
                         self._call(2, "atm_push", {"expect": "hello", "text": "goodbye"}),
-                        self._call(3, "atm_cat", {"buffer": "3"}),
+                        self._call(3, "atm_changes", {}),
+                        self._call(4, "atm_handled", {"id": 2, "note": "done"}),
+                        self._call(5, "atm_cat", {"buffer": "3"}),
                     ],
                     env_dir=d,
                 )
@@ -609,7 +827,10 @@ class TestMcp(unittest.TestCase):
         self.assertTrue(json.loads(replies[1]["result"]["content"][0]["text"])["active"])
         self.assertNotIn("isError", replies[2]["result"])
         self.assertEqual(plugin.reqs[0]["args"], {"expect": "hello", "text": "goodbye"})
-        self.assertIn("hello live buffer", replies[3]["result"]["content"][0]["text"])
+        self.assertIn("tighten this", replies[3]["result"]["content"][0]["text"])
+        self.assertEqual(plugin.reqs[1]["op"], "handled")
+        self.assertEqual(plugin.reqs[1]["args"], {"id": 2, "note": "done"})
+        self.assertIn("hello live buffer", replies[5]["result"]["content"][0]["text"])
 
     def test_failed_write_is_a_tool_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:

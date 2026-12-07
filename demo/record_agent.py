@@ -6,7 +6,8 @@ behind bin/atm.
 
 - ask: serve mark-and-ask requests in order. An edit request is answered
   with one push scoped to the request (its marked text is the `expect`, the
-  replacement is typed live); a question is answered in the scratch panel.
+  replacement is typed live); a question is answered by typing the answer
+  into the buffer, right below the marked paragraph.
 - interrupt: start a rewrite and touch --started so the human can type INTO
   the text being written. That call fails with interrupted_by_human and the
   write is undone; re-read, then finish the rewrite on the text that is
@@ -31,12 +32,10 @@ INTRO = "The API returns structured JSON errors;\nso clients can parse them dire
 FLAGS = "Errors are JSON only; --plain-errors is gone\nand the runbook moved into the repo.\n"
 ONE_SENTENCE = "The API returns structured JSON errors that clients parse directly.\n"
 
-ASK_ANSWER = [
-    "answer (nothing edited — you asked, so I reply here)",
-    "",
-    '"--plain-errors" is gone from this buffer: the Flags section above',
-    "no longer mentions it, and the runbook note moved into the repo.",
-]
+ASK_ANSWER = (
+    "answer: nowhere else — this buffer was the last mention of the flag,\n"
+    "and the runbook note moved into the repo, so it is fully gone.\n"
+)
 
 
 class Agent:
@@ -67,7 +66,7 @@ class Agent:
         """Push `text` in place of `expect`, scoped to the request."""
         if self.started is not None:
             self.started.touch()
-        resp = core.push(self.d, expect, text, where={"request": req["id"]}, timeout=30)
+        resp = core.push(self.d, expect, text, extra={"request": req["id"]}, timeout=30)
         self.transcript.append(
             {"request": req["id"], "prompt": req["prompt"], "revision": resp["revision"]}
         )
@@ -75,7 +74,7 @@ class Agent:
 
 
 def scenario_ask(d: Path, transcript: list[dict[str, Any]], started: Path | None) -> dict[str, Any]:
-    """Serve two edit requests, then answer a question in a scratch panel."""
+    """Serve two edit requests, then answer a question in the text itself."""
     agent = Agent(d, transcript, started)
 
     req = agent.wait_request()
@@ -86,7 +85,15 @@ def scenario_ask(d: Path, transcript: list[dict[str, Any]], started: Path | None
 
     req = agent.wait_request()
     transcript.append({"request": req["id"], "question": req["prompt"]})
-    core.scratch(d, "\n".join(ASK_ANSWER), style="bottom", timeout=30)
+    # the answer is typed right below the marked paragraph: replies live in
+    # the buffer, like any other edit
+    core.push(
+        d,
+        FLAGS,
+        FLAGS + "\n" + ASK_ANSWER,
+        extra={"note": "answering in the text"},
+        timeout=30,
+    )
     return {"ok": True, "requests": 3, "interrupted": 0}
 
 
@@ -98,7 +105,7 @@ def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path)
 
     started.touch()
     try:
-        core.push(d, original, ONE_SENTENCE * 3, where={"request": req["id"]}, timeout=30)
+        core.push(d, original, ONE_SENTENCE * 3, extra={"request": req["id"]}, timeout=30)
     except core.AtmError as exc:
         if "interrupted_by_human" not in str(exc):
             raise

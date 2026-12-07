@@ -4,13 +4,12 @@ One tool per CLI command. Every tool runs the same `atm` entry point this
 server was started by, so the MCP surface cannot drift from the binary: what
 a tool does is exactly `atm <command> ...`.
 
-    atm_status, atm_buffers, atm_cat, atm_requests,
-    atm_push, atm_type, atm_scratch, atm_wait
+    atm_status, atm_buffers, atm_cat, atm_requests, atm_changes,
+    atm_handled, atm_push, atm_type, atm_wait
 
 Register it with your harness yourself if you want MCP (the session briefing
-in AGENT.md names the tool path), for example:
-
-    {"mcpServers": {"agent-type": {"command": "/path/to/bin/atm", "args": ["mcp"]}}}
+in AGENT.md names the tool path), or run `atm install-mcp` once to write the
+configs for opencode and claude into the project root.
 
 Failed or rejected writes come back as tool errors (isError) carrying the
 same message the CLI prints.
@@ -28,29 +27,44 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-SERVER = {"name": "agent-type-with-me", "version": "0.2.0"}
+SERVER = {"name": "agent-type-with-me", "version": "0.3.0"}
 
-INSTRUCTIONS = """agent-type-with-me: the human is editing in nvim right now and these tools
-talk to their live buffers. Files on disk are never written.
-1. atm_requests lists what the human asked: the text they marked, or the line
-   their cursor was on. They can also just type an `agent:` line in a buffer.
-2. atm_cat returns the live text of every buffer (unsaved edits included).
-3. atm_push replaces text: `expect` must appear exactly once in the buffer
-   (or once inside the request given as `request`); it is removed at once and
-   `text` is typed live. atm_type keeps typing where a push ended.
-4. A failed call explains itself: stale_text means the human edited that text
-   first (read again); interrupted_by_human means they typed inside the text
-   being written and the write was undone.
-5. Answer questions with atm_scratch instead of editing text; remove an
-   `agent:` line once handled (push with empty text). Never save files."""
+INSTRUCTIONS = """agent-type-with-me: the human is editing live nvim buffers right now; these
+tools read them and type into them. Files on disk are never written.
+
+1. atm_status shows the live session. When it fails, no nvim session is
+   running: tell the human to start one with :AgentTypeStart.
+2. Listen first, act second: atm_wait blocks until the human edits, asks or
+   stops — call it whenever you are idle, and never edit unasked.
+3. Every human change is an unhandled change: atm_changes lists them with
+   their text (atm_cat has the whole live buffer). Comments have no fixed
+   style: read what they wrote and judge whether it is directed at you —
+   an instruction, a question, a note about the text.
+4. Act only when it is clear what to do, and do exactly that: atm_push
+   replaces quoted text (it must appear exactly once; the old text goes at
+   once and the new text is typed live — answers included, you reply in the
+   buffer), atm_type continues a write. Keep each write paragraph-sized.
+   A short note (at most 80 chars) is flashed to the human while you write.
+5. Mark what you processed: atm_handled with the change id (or all) once you
+   acted on a change or decided it needs no action. A push that replaces
+   the changed text handles it automatically.
+6. A failed call explains itself: stale_text means the human edited that
+   text first (run atm_cat again); interrupted_by_human means they typed
+   inside the text you were writing (re-read and write again).
+
+Never save or write files: saving stays the human's job."""
 
 _DIR = {"type": "string", "description": "session dir (default: the project's own session)"}
 _BUFFER = {"type": "string", "description": "which buffer: its number, file name or path"}
+_NOTE = {
+    "type": "string",
+    "description": "short comment flashed to the human in the status bar (at most 80 chars)",
+}
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "atm_status",
-        "description": "Live session state: mode, shared buffers, open requests, agent position.",
+        "description": "Live session state: mode, buffers, unhandled changes, agent position.",
         "inputSchema": {"type": "object", "properties": {"dir": _DIR}},
     },
     {
@@ -66,17 +80,42 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_requests",
-        "description": "What the human asked: the marked text (region) or the cursor line, "
-        "plus their prompt. Open requests first unless all is true.",
+        "description": "What the human marked and asked with :AgentTypeAsk. "
+        "Open requests first unless all is true.",
         "inputSchema": {
             "type": "object",
             "properties": {"all": {"type": "boolean"}, "dir": _DIR},
         },
     },
     {
+        "name": "atm_changes",
+        "description": "The human's buffer changes, oldest first, with their text — "
+        "unhandled ones only, unless all is true. Comments have no fixed style: "
+        "read them and judge whether one is directed at you.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"all": {"type": "boolean"}, "dir": _DIR},
+        },
+    },
+    {
+        "name": "atm_handled",
+        "description": "Mark one change handled (pass id) or every open change (pass all). "
+        "Use it once you acted on a change or decided it needs no action.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "all": {"type": "boolean"},
+                "note": _NOTE,
+                "dir": _DIR,
+            },
+        },
+    },
+    {
         "name": "atm_push",
         "description": "Replace text in a live buffer. `expect` must appear exactly once "
-        "(or once inside `request`); it is removed at once and `text` is typed live.",
+        "(or once inside `request`); it is removed at once and `text` is typed live. "
+        "Answers go into the buffer the same way.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -84,6 +123,7 @@ TOOLS: list[dict[str, Any]] = [
                 "text": {"type": "string"},
                 "buffer": _BUFFER,
                 "request": {"type": "integer"},
+                "note": _NOTE,
                 "timeout": {"type": "number"},
                 "dir": _DIR,
             },
@@ -98,21 +138,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "text": {"type": "string"},
                 "buffer": _BUFFER,
+                "note": _NOTE,
                 "timeout": {"type": "number"},
-                "dir": _DIR,
-            },
-            "required": ["text"],
-        },
-    },
-    {
-        "name": "atm_scratch",
-        "description": "Show text in the answer panel (style bottom or split); "
-        "empty text closes it.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "text": {"type": "string"},
-                "style": {"type": "string", "enum": ["bottom", "split"]},
                 "dir": _DIR,
             },
             "required": ["text"],
@@ -138,33 +165,46 @@ TOOL_COMMANDS = {
     "atm_buffers": "buffers",
     "atm_cat": "cat",
     "atm_requests": "requests",
+    "atm_changes": "changes",
+    "atm_handled": "handled",
     "atm_push": "push",
     "atm_type": "type",
-    "atm_scratch": "scratch",
     "atm_wait": "wait",
 }
 
 
-def build_argv(name: str, args: dict[str, Any]) -> list[str]:
-    """Build the argv a tool call becomes; KeyError when the tool is unknown."""
-    argv = [TOOL_COMMANDS[name]]
+def _tool_flags(name: str, args: dict[str, Any]) -> list[str]:
+    """Return the flag-shaped part of a tool call: --json, --all, --id."""
     if name == "atm_status":
-        argv.append("--json")
-    if name == "atm_requests" and args.get("all"):
-        argv.append("--all")
+        return ["--json"]
+    out: list[str] = []
+    if name in ("atm_requests", "atm_changes", "atm_handled") and args.get("all"):
+        out.append("--all")
+    elif name == "atm_handled" and "id" in args:
+        out += ["--id", str(int(args["id"]))]
+    return out
+
+
+def _tool_values(name: str, args: dict[str, Any]) -> list[str]:
+    """Return the --key value part of a tool call, in the order the CLI accepts."""
+    out: list[str] = []
     if name == "atm_cat" and "buffer" in args:
-        argv.append(str(args["buffer"]))
-    for key in ("buffer", "expect", "text", "style"):
+        out.append(str(args["buffer"]))
+    for key in ("buffer", "expect", "text", "note"):
         if key in args and not (name == "atm_cat" and key == "buffer"):
-            argv += ["--" + key, str(args[key])]
+            out += ["--" + key, str(args[key])]
     for key in ("request", "after"):
         if key in args:
-            argv += ["--" + key, str(int(args[key]))]
-    if "timeout" in args:
-        argv += ["--timeout", str(args["timeout"])]
-    if "dir" in args:
-        argv += ["--dir", str(args["dir"])]
-    return argv
+            out += ["--" + key, str(int(args[key]))]
+    for key in ("timeout", "dir"):
+        if key in args:
+            out += ["--" + key, str(args[key])]
+    return out
+
+
+def build_argv(name: str, args: dict[str, Any]) -> list[str]:
+    """Build the argv a tool call becomes; KeyError when the tool is unknown."""
+    return [TOOL_COMMANDS[name], *_tool_flags(name, args), *_tool_values(name, args)]
 
 
 @contextmanager

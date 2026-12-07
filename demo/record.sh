@@ -2,8 +2,8 @@
 # Record the README showcase gif: you mark a section and ask with
 # :AgentTypeAsk; the agent answers with ONE text-anchored write (the marked
 # text is replaced at once, the replacement is typed live) — while you
-# already mark and ask the next change. A question is answered in the
-# scratch panel instead of editing text.
+# already mark and ask the next change. A question is answered by typing
+# the answer into the buffer, right below the marked paragraph.
 # Result: demo/recording.gif
 set -uo pipefail
 
@@ -86,7 +86,7 @@ grep -q '"requests": 3' tmp/rec-agent.out || {
   exit 1
 }
 
-echo "== edits landed; the question was answered in a scratch panel =="
+echo "== edits landed; the question was answered in the text itself =="
 sleep 0.5
 rec_finish demo/recording.gif
 echo "RECORDING-DONE"

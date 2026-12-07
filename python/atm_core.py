@@ -16,11 +16,12 @@ session anywhere under type-with-me/ is used instead.
     resp-%06d.json       -> {seq, echo, ok, revision?, error?, detail?}
     notifications.jsonl  -> human events: edits, requests, session, review
     requests.json        -> [{id, prompt, region?, cursor, open, ...}]
+    changes.json         -> [{id, buffer, first, last, text, open, ...}] human edits
 
 Ops (text is the address; the agent never sends a position):
-    push    {expect, text, buf?, request?}  replace text that must match once
-    type    {text, buf?}                    keep typing where a write ended
-    scratch {text, style}                   answer panel (empty text closes)
+    push    {expect, text, buf?, request?, note?}  replace text that must match once
+    type    {text, buf?, note?}                    keep typing where a write ended
+    handled {id | all, note?}                      mark a human change processed
 
 A request carries the CURRENT nonce (read here for the agent) and a random
 `echo` id that the response must copy, so a response can only ever be matched
@@ -45,7 +46,9 @@ log = logging.getLogger("atm")
 STATE = "state.json"
 NOTIFICATIONS = "notifications.jsonl"
 REQUESTS = "requests.json"
+CHANGES = "changes.json"
 APP_DIRNAME = "type-with-me"
+SERVER_NAME = "agent-type"
 
 
 class AtmError(Exception):
@@ -271,23 +274,29 @@ def push(
     expect: str,
     text: str,
     *,
-    where: dict[str, Any] | None = None,
+    extra: dict[str, Any] | None = None,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Replace `expect` (must be in the buffer exactly once) with `text`.
 
-    `where` narrows the search: {"buf": nr} picks the buffer and
-    {"request": id} requires the match to lie inside that request's text.
+    `extra` narrows the call: {"buf": nr} picks the buffer, {"request": id}
+    requires the match to lie inside that request's text, and {"note": str}
+    is a short comment nvim flashes to the human while the write runs.
     """
     if not expect:
         raise AtmError("edit rejected: bad_arg_expect — quote the text to replace with --expect")
     return raise_on_reject(
-        submit(d, "push", {"expect": expect, "text": text, **(where or {})}, timeout=timeout)
+        submit(d, "push", {"expect": expect, "text": text, **(extra or {})}, timeout=timeout)
     )
 
 
 def type_text(
-    d: Path, text: str, *, buf: int | None = None, timeout: float = 15.0
+    d: Path,
+    text: str,
+    *,
+    buf: int | None = None,
+    note: str | None = None,
+    timeout: float = 15.0,
 ) -> dict[str, Any]:
     """Keep typing word-sized `text` where the last write ended."""
     if not text:
@@ -295,17 +304,42 @@ def type_text(
     args: dict[str, Any] = {"text": text}
     if buf is not None:
         args["buf"] = buf
+    if note is not None:
+        args["note"] = note
     return raise_on_reject(submit(d, "type", args, timeout=timeout))
 
 
-def scratch(
-    d: Path, text: str, *, style: str | None = None, timeout: float = 15.0
+def handled(
+    d: Path,
+    *,
+    change: int | None = None,
+    mark_all: bool = False,
+    note: str | None = None,
+    timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Show `text` in the answer panel (empty text closes it)."""
-    args: dict[str, Any] = {"text": text}
-    if style is not None:
-        args["style"] = style
-    return raise_on_reject(submit(d, "scratch", args, timeout=timeout))
+    """Mark one human change (by id) or every open change as processed.
+
+    `note` is a short comment nvim flashes to the human instead.
+    """
+    args: dict[str, Any] = {}
+    if change is not None:
+        args["id"] = int(change)
+    if mark_all:
+        args["all"] = True
+    if note is not None:
+        args["note"] = note
+    return raise_on_reject(submit(d, "handled", args, timeout=timeout))
+
+
+def changes(d: Path, *, include_closed: bool = False) -> list[dict[str, Any]]:
+    """Return the human's buffer changes, oldest first (open ones by default)."""
+    path = d / CHANGES
+    if not path.is_file():
+        return []
+    out = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(out, list):
+        return []
+    return [c for c in out if include_closed or c.get("open")]
 
 
 def requests(d: Path, *, include_closed: bool = False) -> list[dict[str, Any]]:
@@ -356,3 +390,84 @@ def wait(d: Path, after: int, timeout: float | None = None) -> dict[str, Any]:
         if deadline is not None and time.monotonic() >= deadline:
             raise SubmitTimeoutError(f"no notification after n={after} within {timeout}s")
         time.sleep(0.05)
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    """Read a JSON object from path; {} when the file does not exist yet."""
+    if not path.is_file():
+        return {}
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AtmError(f"cannot read {path}: {exc} — add the server by hand instead") from exc
+    if not isinstance(obj, dict):
+        raise AtmError(f"{path} does not hold a JSON object; add the server by hand instead")
+    return obj
+
+
+def _write_json_object(path: Path, obj: dict[str, Any]) -> None:
+    """Write a JSON object with stable formatting, atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, json.dumps(obj, indent=2) + "\n")
+
+
+def install_mcp(root: Path, binary: Path, harness: str = "all") -> dict[str, Any]:
+    """Write MCP configs for the chosen harnesses into the project `root`.
+
+    `harness` is "claude", "opencode" or "all". Idempotent: existing files are
+    merged, unrelated servers and settings are preserved, and the
+    `agent-type` entry always points at this binary. Both harnesses start
+    `atm mcp` from the project root, so session discovery scopes the agent
+    to this project without --dir.
+
+      .mcp.json                claude code, project scope (stdio server)
+      .claude/settings.json    claude code, tool allowlist (no confirmations)
+      .opencode/opencode.json  opencode, in its own file so hand-written
+                               root configs (possibly jsonc) stay untouched
+    """
+    if harness not in ("claude", "opencode", "all"):
+        raise AtmError(f"unknown harness {harness!r}: claude, opencode or all")
+    root = Path(root)
+    binary = Path(binary).resolve()
+    if not binary.is_file():
+        raise AtmError(f"agent CLI not found at {binary}")
+    root.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+
+    if harness in ("claude", "all"):
+        mcp_json = _read_json_object(root / ".mcp.json")
+        servers = mcp_json.get("mcpServers")
+        if servers is None:
+            servers = {}
+            mcp_json["mcpServers"] = servers
+        elif not isinstance(servers, dict):
+            raise AtmError(f"{root / '.mcp.json'} has no mcpServers object; add the server by hand")
+        servers[SERVER_NAME] = {"type": "stdio", "command": str(binary), "args": ["mcp"]}
+        _write_json_object(root / ".mcp.json", mcp_json)
+        written.append(".mcp.json")
+
+        settings_path = root / ".claude" / "settings.json"
+        settings = _read_json_object(settings_path)
+        permissions = settings.setdefault("permissions", {})
+        allow = permissions.setdefault("allow", [])
+        if not isinstance(allow, list):
+            raise AtmError(f"{settings_path} has no permissions.allow list; add rules by hand")
+        rule = f"mcp__{SERVER_NAME}"
+        if rule not in allow:
+            allow.append(rule)
+            _write_json_object(settings_path, settings)
+            written.append(".claude/settings.json")
+
+    if harness in ("opencode", "all"):
+        oc_path = root / ".opencode" / "opencode.json"
+        oc_json = _read_json_object(oc_path)
+        oc_servers = oc_json.setdefault("mcp", {}).setdefault("servers", {})
+        oc_servers[SERVER_NAME] = {
+            "type": "local",
+            "command": [str(binary), "mcp"],
+            "protocol": "legacy",
+        }
+        _write_json_object(oc_path, oc_json)
+        written.append(".opencode/opencode.json")
+
+    return {"root": str(root), "harness": harness, "files": written, "command": str(binary)}

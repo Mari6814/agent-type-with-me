@@ -7,15 +7,21 @@
 --   req-%06d.json        agent request written by the CLI  {seq, nonce, op, args, echo}
 --   resp-%06d.json       plugin response: ok, or an error the agent must handle
 --   notifications.jsonl  feed of human events (debounced edits, requests, ...)
---   requests.json        what the human asked, and whether it is still open
+--   requests.json        what the human marked and asked, and whether it is open
+--   changes.json         every human change, unhandled until the agent processes it
 --   events.log           audit log of every applied/rejected write
 --   AGENT.md             the briefing the human hands to the agent
 --
 -- Text is the address. The agent never sends a position:
---   push  {expect, text, buf?, request?}  `expect` must be in the buffer
---         exactly once; it is removed at once and `text` is typed live
---   type  {text, buf?}                    keep typing where the last write ended
---   scratch {text, style}                 answer panel (empty text closes it)
+--   push    {expect, text, buf?, request?, note?}  `expect` must be in the
+--           buffer exactly once; it is removed at once and `text` is typed live
+--   type    {text, buf?, note?}                   keep typing where a write ended
+--   handled {id | all, note?}                     mark a human change processed
+--
+-- The human's comments have no fixed style: every debounced human edit is an
+-- UNHANDLED CHANGE (tracked in changes.json, tinted in the gutter) until the
+-- agent acts on it — a push that replaces the changed text handles it — or
+-- marks it handled. Handled state is independent of what is saved on disk.
 --
 -- While a write is being typed its block is bounded by two extmarks. If the
 -- human types inside that block, its text no longer equals what the agent
@@ -33,8 +39,6 @@ local uv = vim.uv or vim.loop
 
 local M = {}
 
--- a line addressed to the agent: optional comment punctuation, "agent:", text
-local COMMENT_LINE = "^%s*[%p%s]-agent:%s*(.-)%s*$"
 local MAXCOL = 2147483647
 
 local S = {
@@ -44,14 +48,15 @@ local S = {
   revision = 0,
   nonce = nil,
   last_seq = 0,
-  mode = "review",
+  mode = "auto",
   caret = nil, -- {buf, lnum, col}: where the agent types next
   buffers = {}, -- [bufnr] = true for every shared buffer
   ticks = {}, -- [bufnr] = changedtick right after the plugin's own change
-  human_marks = {}, -- [bufnr] = extmarks of unprocessed human lines
-  requests = {}, -- the human's requests, oldest first
+  requests = {}, -- the human's :AgentTypeAsk requests, oldest first
+  changes = {}, -- the human's buffer changes, oldest first
   last_request_buf = nil,
-  limits = { push_bytes = 4000, type_bytes = 200, scratch_bytes = 4000 },
+  last_note = nil, -- {text, at}: the last note flashed to the human
+  limits = { push_bytes = 4000, type_bytes = 200, note_bytes = 80, change_bytes = 4000 },
   poll_ms = 50,
   notify_debounce_ms = 400,
   notify_hard_cap_ms = 2000,
@@ -64,10 +69,8 @@ local S = {
   notify_timer = nil,
   augroup = nil,
   ns = nil, -- what is drawn: agent caret, in-flight block
-  human_ns = nil,
+  human_ns = nil, -- the unhandled-change tints
   anchor_ns = nil, -- positions that must survive redraws
-  comment_ns = nil,
-  scratch = nil,
   traffic = {},
   debug = nil,
   typing_ms = 25,
@@ -85,65 +88,19 @@ local function log_event(kind, detail)
   )
 end
 
--- The agent's scratch buffer: a named, read-only buffer the agent can show
--- in a split (side by side) or a bottom popup, copen-style.
-local function scratch_win()
-  if not S.scratch or not S.scratch.buf then
-    return nil
-  end
-  for _, w in ipairs(api.nvim_list_wins()) do
-    if api.nvim_win_is_valid(w) and api.nvim_win_get_buf(w) == S.scratch.buf then
-      return w
-    end
-  end
-  return nil
-end
+-- ------------------------------------------------------------ agent notes
 
-local function handle_scratch(d)
-  if d.text == "" then
-    local w = scratch_win()
-    if w then
-      pcall(api.nvim_win_close, w, true)
-    end
-    if S.scratch and S.scratch.buf then
-      pcall(api.nvim_buf_delete, S.scratch.buf, { force = true })
-    end
-    S.scratch = nil
+-- A short comment the agent attaches to a write; flashed in the message
+-- area for a few seconds so the human can keep their eyes on the text.
+local function flash_note(text)
+  if not text or text == "" then
     return
   end
-  if not S.scratch or not S.scratch.buf or not api.nvim_buf_is_valid(S.scratch.buf) then
-    local buf = api.nvim_create_buf(false, true)
-    pcall(api.nvim_buf_set_name, buf, "agent_type://scratch")
-    S.scratch = { buf = buf, style = d.style }
-  end
-  local lines = ops.split_lines(d.text)
-  pcall(api.nvim_set_option_value, "modifiable", true, { buf = S.scratch.buf })
-  api.nvim_buf_set_lines(S.scratch.buf, 0, -1, false, lines)
-  pcall(api.nvim_set_option_value, "modifiable", false, { buf = S.scratch.buf })
-  if not scratch_win() then
-    -- enter=false (positional): the human keeps their cursor and focus
-    local config = { split = (d.style == "split") and "right" or "below" }
-    local ok, win = pcall(api.nvim_open_win, S.scratch.buf, false, config)
-    if ok and win and d.style == "bottom" then
-      pcall(api.nvim_win_set_height, win, math.max(3, math.min(12, #lines + 2)))
-      pcall(api.nvim_set_option_value, "winfixheight", true, { win = win })
-    end
-  end
-end
-
-local function scratch_state()
-  if not S.scratch or not S.scratch.buf or not api.nvim_buf_is_valid(S.scratch.buf) then
-    return nil
-  end
-  local lines = api.nvim_buf_line_count(S.scratch.buf)
-  local preview = lines > 0 and (api.nvim_buf_get_lines(S.scratch.buf, 0, 1, false)[1] or "") or ""
-  return {
-    style = S.scratch.style,
-    buf = S.scratch.buf,
-    win = scratch_win() ~= nil,
-    lines = lines,
-    preview = ops.preview(preview),
-  }
+  S.last_note = { text = text, at = util.now() }
+  api.nvim_echo({ { "agent: " .. text, "Comment" } }, false, {})
+  vim.defer_fn(function()
+    api.nvim_echo({ { "" } }, false, {})
+  end, 3000)
 end
 
 -- Optional debug side panel: only opened when the human asks for it. It shows
@@ -277,6 +234,16 @@ local function line_text(buf, lnum)
   return (api.nvim_buf_get_lines(buf, math.max(0, lnum - 1), lnum, false)[1] or "")
 end
 
+local function count_open_changes()
+  local open = 0
+  for _, ch in ipairs(S.changes) do
+    if ch.open then
+      open = open + 1
+    end
+  end
+  return open
+end
+
 local function state_obj()
   local buffers = {}
   for _, buf in ipairs(shared_buffers()) do
@@ -302,12 +269,13 @@ local function state_obj()
     buffers = buffers,
     caret = caret,
     interrupted = S.interrupted,
-    scratch = scratch_state(),
+    note = S.last_note,
     limits = S.limits,
     typing_ms = S.typing_ms,
     typing_cap_ms = S.typing_cap_ms,
     notify_count = S.notify_count,
     requests_open = open,
+    changes_open = count_open_changes(),
     started_at = S.started_at,
     updated_at = util.now(),
   }
@@ -332,11 +300,13 @@ local function log_notification(kind, obj)
   obj.revision = S.revision
   obj.nonce = S.nonce
   util.append_line(S.dir .. "/notifications.jsonl", vim.json.encode(obj))
+  return obj
 end
 
-local detect_comments -- forward declaration (needs request helpers below)
+local upsert_change -- forward declaration (needs the anchor helpers below)
 
--- One notification per typing burst, after the quiet window.
+-- One notification per typing burst, after the quiet window. The burst also
+-- becomes (or merges into) an unhandled change the agent can read and close.
 local function flush_notify()
   local p = S.pending_notify
   if not p then
@@ -344,12 +314,13 @@ local function flush_notify()
   end
   S.pending_notify = nil
   S.notify_deadline = nil
-  -- an `agent:` line counts once it is fully typed, not on every keystroke
-  detect_comments(p.buffer.nr, p.firstline - 1, p.lastline)
-  log_notification(
-    "human_edit",
-    { buffer = p.buffer, firstline = p.firstline, lastline = p.lastline }
-  )
+  local ch = upsert_change(p.buffer.nr, p.firstline, p.lastline, S.notify_count + 1)
+  log_notification("human_edit", {
+    buffer = p.buffer,
+    firstline = p.firstline,
+    lastline = p.lastline,
+    change = ch and ch.id or nil,
+  })
 end
 
 -- Typing bursts are announced once, after a short quiet window.
@@ -483,7 +454,6 @@ local function request_obj(req)
     source = req.source,
     prompt = req.prompt,
     buffer = req.buffer,
-    comment = req.comment,
     region = req.region,
     cursor = req.cursor,
     open = req.open,
@@ -505,18 +475,18 @@ local function write_requests()
   util.write_json(S.dir .. "/requests.json", list)
 end
 
--- A request is how the human talks to the agent: an `agent:` line typed into
--- a buffer, or :AgentTypeAsk. It carries the marked text (region) or, when
--- nothing is marked, the line the cursor was on.
-local function new_request(buf, source, prompt, comment)
+-- A request is the human being EXPLICIT: :AgentTypeAsk, with the marked text
+-- (region) or, when nothing is marked, the line the cursor was on. Ordinary
+-- typed comments need no marker: they surface as unhandled changes the agent
+-- reads and judges.
+local function new_request(buf, source, prompt)
   local sel = last_selection(buf)
-  local cur = human_cursor(buf) or { comment and comment.line or 1, 0 }
+  local cur = human_cursor(buf) or { 1, 0 }
   local req = {
     id = 0,
     source = source,
     prompt = prompt,
     buffer = buffer_obj(buf),
-    comment = comment,
     region = nil,
     cursor = { line = cur[1], col = cur[2], text = line_text(buf, cur[1]) },
     anchors = {},
@@ -534,9 +504,6 @@ local function new_request(buf, source, prompt, comment)
     local n = api.nvim_buf_line_count(buf)
     local ep = (sel[5] and sel[3] < n) and { sel[3], 0 } or { sel[3] - 1, sel[4] }
     add_anchor(req, buf, { sel[1] - 1, sel[2] }, ep)
-  end
-  if comment then
-    add_anchor(req, buf, { comment.line - 1, 0 }, { comment.line - 1, #comment.text })
   end
   S.requests[#S.requests + 1] = req
   if #S.requests > 200 then
@@ -563,68 +530,52 @@ local function announce_request(req)
   )
 end
 
--- A newly typed line that starts with optional comment characters followed
--- by "agent:" is a message to the agent.
-local function parse_agent_comment(line)
-  local prompt = line:match(COMMENT_LINE)
-  if not prompt then
+-- ------------------------------------------------------ unhandled changes
+
+-- The human's fresh edits are UNHANDLED CHANGES: tinted in the gutter and
+-- listed in changes.json until the agent processes them — a push that
+-- replaces the changed text, or the explicit `handled` op. Handled state
+-- is independent of what is saved on disk: :w never touches it.
+
+-- Current 1-based [first, last] line range of a change's anchored region.
+local function change_region(buf, ch)
+  local lp, rp = mark_pos(buf, ch.left), mark_pos(buf, ch.right)
+  if not lp or not rp then
     return nil
   end
-  return (prompt:gsub("%s*%-%->%s*$", ""))
-end
-
-local function seen_comment(buf, row)
-  local marks = api.nvim_buf_get_extmarks(
-    buf,
-    S.comment_ns,
-    { row, 0 },
-    { row + 1, 0 },
-    { limit = 1 }
-  )
-  return #marks > 0 and marks[1][2] == row
-end
-
--- Newly typed lines (0-based rows [first, last)) that start with optional
--- comment characters followed by "agent:" are messages to the agent.
-detect_comments = function(buf, first, last)
-  local lines = api.nvim_buf_get_lines(buf, first, last, false)
-  for i, line in ipairs(lines) do
-    local row = first + i - 1
-    local prompt = parse_agent_comment(line)
-    if prompt and not seen_comment(buf, row) then
-      api.nvim_buf_set_extmark(buf, S.comment_ns, row, 0, { right_gravity = false })
-      announce_request(new_request(buf, "comment", prompt, { line = row + 1, text = line }))
-    end
-  end
-end
-
--- ------------------------------------------------------- human change marks
-
--- Mark the human's fresh changes so they can SEE which of their edits the
--- agent has not processed yet; cleared by the agent's next completed write.
-local function clear_human_marks(buf)
-  for _, id in ipairs(S.human_marks[buf] or {}) do
-    pcall(api.nvim_buf_del_extmark, buf, S.human_ns, id)
-  end
-  S.human_marks[buf] = {}
-end
-
-local function mark_human_lines(buf, a, b)
   local n = api.nvim_buf_line_count(buf)
-  a = math.max(0, math.min(a, n - 1))
-  b = math.max(a, math.min(b, n - 1))
-  local keep = {}
-  for _, id in ipairs(S.human_marks[buf] or {}) do
-    local pos = extmark_pos(buf, S.human_ns, id)
-    if not pos or pos[1] < a or pos[1] > b then
-      keep[#keep + 1] = id
-    else
-      pcall(api.nvim_buf_del_extmark, buf, S.human_ns, id)
-    end
+  local first = math.max(1, math.min(lp[1] + 1, n))
+  local last = rp[2] == 0 and rp[1] or rp[1] + 1
+  return first, math.max(first, math.min(last, n))
+end
+
+-- [from, to) byte offsets of a change's anchored region within `lines`.
+local function change_offsets(buf, ch, lines)
+  local lp, rp = mark_pos(buf, ch.left), mark_pos(buf, ch.right)
+  if not lp or not rp then
+    return nil
   end
-  S.human_marks[buf] = keep
-  for row = a, b do
-    local id = api.nvim_buf_set_extmark(buf, S.human_ns, row, 0, {
+  return ops.pos_to_offset(lines, lp[1], lp[2]), ops.pos_to_offset(lines, rp[1], rp[2])
+end
+
+local function unmark_change(ch)
+  for _, id in ipairs(ch.marks or {}) do
+    pcall(api.nvim_buf_del_extmark, ch.buf, S.human_ns, id)
+  end
+  ch.marks = {}
+end
+
+-- Tint every line of the change so the human SEES which of their edits the
+-- agent has not processed yet (sign • per line + amber line highlight).
+local function mark_change_lines(ch)
+  unmark_change(ch)
+  local first, last = change_region(ch.buf, ch)
+  if not first then
+    return
+  end
+  ch.marks = {}
+  for row = first - 1, last - 1 do
+    local id = api.nvim_buf_set_extmark(ch.buf, S.human_ns, row, 0, {
       end_row = row,
       end_col = 0,
       line_hl_group = "AgentTypePendingHuman",
@@ -633,9 +584,122 @@ local function mark_human_lines(buf, a, b)
       priority = 100,
     })
     if id then
-      S.human_marks[buf][#S.human_marks[buf] + 1] = id
+      ch.marks[#ch.marks + 1] = id
     end
   end
+end
+
+local function close_change(ch)
+  if not ch.open then
+    return false
+  end
+  ch.open = false
+  ch.handled_at = util.now()
+  unmark_change(ch)
+  return true
+end
+
+local function change_obj(ch)
+  local first, last = change_region(ch.buf, ch)
+  local o = {
+    id = ch.id,
+    buffer = ch.buffer,
+    first = first or ch.first,
+    last = last or ch.last,
+    text = ch.text,
+    open = ch.open,
+    at = ch.at,
+    revision = ch.revision,
+  }
+  if ch.handled_at then
+    o.handled_at = ch.handled_at
+  end
+  return o
+end
+
+local function write_changes()
+  local list = {}
+  for _, ch in ipairs(S.changes) do
+    list[#list + 1] = change_obj(ch)
+  end
+  -- an empty lua table would encode as {}; the agent expects a list
+  local text = #list == 0 and "[]" or vim.json.encode(list)
+  util.write_file(S.dir .. "/changes.json", text .. "\n")
+end
+
+-- One typing burst becomes one change. A burst that touches an unhandled
+-- change of the same buffer merges into it (region extended, text re-read),
+-- so typing in one place keeps a single open change instead of stacking.
+upsert_change = function(buf, first, last, new_id)
+  if not S.active or not S.buffers[buf] then
+    return nil
+  end
+  first = math.max(1, first)
+  last = math.max(first, last)
+  local lines = lines_of(buf)
+  local from = ops.pos_to_offset(lines, first - 1, 0)
+  local to = ops.pos_to_offset(lines, last, 0)
+  local target, drop = nil, {}
+  local lo, hi = first, last
+  for _, ch in ipairs(S.changes) do
+    if ch.open and ch.buf == buf then
+      local cf, cl = change_offsets(buf, ch, lines)
+      if cf and cf < to and cl > from then
+        if not target then
+          target = ch
+        else
+          drop[#drop + 1] = ch
+        end
+        local f, l = change_region(buf, ch)
+        if f then
+          lo = math.min(lo, f)
+          hi = math.max(hi, l)
+        end
+      end
+    end
+  end
+  if target then
+    for _, ch in ipairs(drop) do
+      pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, ch.left)
+      pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, ch.right)
+      unmark_change(ch)
+    end
+    for i = #S.changes, 1, -1 do
+      if vim.tbl_contains(drop, S.changes[i]) then
+        table.remove(S.changes, i)
+      end
+    end
+    pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, target.left)
+    pcall(api.nvim_buf_del_extmark, buf, S.anchor_ns, target.right)
+    unmark_change(target)
+  else
+    target = {
+      id = new_id,
+      buf = buf,
+      buffer = buffer_obj(buf),
+      open = true,
+      marks = {},
+      at = util.now(),
+    }
+    S.changes[#S.changes + 1] = target
+    if #S.changes > 200 then
+      table.remove(S.changes, 1)
+    end
+  end
+  target.first = lo
+  target.last = hi
+  target.revision = S.revision
+  local region = table.concat(api.nvim_buf_get_lines(buf, lo - 1, hi, false), "\n")
+  if #region > S.limits.change_bytes then
+    region = region:sub(1, S.limits.change_bytes) .. "...[truncated]"
+  end
+  target.text = region
+  target.left = api.nvim_buf_set_extmark(buf, S.anchor_ns, lo - 1, 0, { right_gravity = false })
+  target.right = api.nvim_buf_set_extmark(buf, S.anchor_ns, hi, 0, {})
+  mark_change_lines(target)
+  write_changes()
+  write_state()
+  return target
 end
 
 -- ----------------------------------------------------------------- drawing
@@ -800,7 +864,16 @@ local function finish_write(d)
     S.interrupted = false
     log_event("resume", "rev=" .. S.revision)
   end
-  clear_human_marks(d.buf)
+  -- changes the agent demonstrably processed: their text was just replaced
+  local handled_any = false
+  for _, ch in ipairs(d.handles or {}) do
+    if close_change(ch) then
+      handled_any = true
+    end
+  end
+  if handled_any then
+    write_changes()
+  end
   local closed = false
   for _, id in ipairs(d.closes) do
     local r = find_request(id)
@@ -898,6 +971,8 @@ end
 -- longer than g:agent_type_typing_cap_ms.
 local function start_write(d)
   d.closes = d.closes or {}
+  d.handles = d.handles or {}
+  flash_note(d.note)
   d.typed = ""
   d.pos = 1
   if S.typing_ms <= 0 or #d.text <= 1 then
@@ -925,6 +1000,20 @@ end
 local STALE_TEXT = "the expected text is not in the buffer (edited since you read it?); "
   .. "run atm cat and quote the current text"
 
+-- A write may carry a short note for the human; validate it once here.
+local function check_note(args)
+  if args.note == nil then
+    return nil
+  end
+  if type(args.note) ~= "string" then
+    return "bad_arg_note", "pass the note as text"
+  end
+  if #args.note > S.limits.note_bytes then
+    return "too_large", "at most " .. S.limits.note_bytes .. " bytes per note"
+  end
+  return nil
+end
+
 -- push: the expected text must be in the buffer exactly once (or once inside
 -- the request the agent answers); it is removed at once, then the new text
 -- is typed in its place.
@@ -938,6 +1027,10 @@ local function begin_push(seq, echo, args)
   end
   if type(args.text) ~= "string" then
     return nil, "bad_arg_text", "pass the new text with --text (may be empty to delete)"
+  end
+  err, detail = check_note(args)
+  if err then
+    return nil, err, detail
   end
   if #args.expect > S.limits.push_bytes or #args.text > S.limits.push_bytes then
     return nil, "too_large", "at most " .. S.limits.push_bytes .. " bytes per push"
@@ -985,6 +1078,16 @@ local function begin_push(seq, echo, args)
       end
     end
   end
+  -- unhandled changes whose text this write replaces are handled by it
+  local handles = {}
+  for _, ch in ipairs(S.changes) do
+    if ch.open and ch.buf == buf then
+      local cf, cl = change_offsets(buf, ch, lines)
+      if cf and cf < to and cl > from then
+        handles[#handles + 1] = ch
+      end
+    end
+  end
   local sp, ep = ops.offset_to_pos(lines, from), ops.offset_to_pos(lines, to)
   S.applying = buf
   local ok, werr = pcall(api.nvim_buf_set_text, buf, sp[1], sp[2], ep[1], ep[2], { "" })
@@ -1006,6 +1109,8 @@ local function begin_push(seq, echo, args)
     left = left,
     right = right,
     closes = closes,
+    handles = handles,
+    note = args.note,
     fresh = true, -- the removal above opened this write's undo block
   })
   return true
@@ -1021,9 +1126,13 @@ local function begin_type(seq, echo, args)
       "too_large",
       "at most " .. S.limits.type_bytes .. " bytes per type; use push for more"
   end
-  local buf, err, detail = resolve_buffer(args.buf)
-  if not buf then
+  local err, detail = check_note(args)
+  if err then
     return nil, err, detail
+  end
+  local buf, err2, detail2 = resolve_buffer(args.buf)
+  if not buf then
+    return nil, err2, detail2
   end
   if not (S.caret and S.caret.buf == buf) then
     return nil, "no_position", "nothing was written in this buffer yet: use push first"
@@ -1043,27 +1152,53 @@ local function begin_type(seq, echo, args)
     left = left,
     right = right,
     closes = {},
+    handles = {},
+    note = args.note,
   })
   return true
 end
 
-local function apply_scratch(seq, echo, args)
-  local text = args.text
-  if type(text) ~= "string" then
-    return nil, "bad_arg_text", "pass the panel text with --text (empty closes it)"
+-- handled: the agent marks one change (or all) as processed. This is ledger
+-- state, not a buffer write, so review mode never gates it.
+local function apply_handled(seq, echo, args)
+  local err, detail = check_note(args)
+  if err then
+    return nil, err, detail
   end
-  if #text > S.limits.scratch_bytes then
-    return nil, "too_large", "at most " .. S.limits.scratch_bytes .. " bytes"
+  local marked = {}
+  if args.all then
+    for _, ch in ipairs(S.changes) do
+      if ch.open then
+        marked[#marked + 1] = ch
+      end
+    end
+  elseif type(args.id) == "number" then
+    for _, ch in ipairs(S.changes) do
+      if ch.id == args.id then
+        if not ch.open then
+          return nil, "no_such_change", "change " .. args.id .. " is already handled"
+        end
+        marked[#marked + 1] = ch
+        break
+      end
+    end
+    if #marked == 0 then
+      return nil, "no_such_change", "no open change with id " .. tostring(args.id)
+    end
+  else
+    return nil, "bad_arg_id", "pass the change id (see atm changes) or all"
   end
-  local style = args.style or "bottom"
-  if style ~= "split" and style ~= "bottom" then
-    return nil, "bad_arg_style", "style is bottom or split"
+  for _, ch in ipairs(marked) do
+    close_change(ch)
   end
-  handle_scratch({ text = text, style = style })
+  write_changes()
+  flash_note(
+    args.note or string.format("handled %s", args.all and "your changes" or ("change " .. args.id))
+  )
   write_state()
   respond(
     seq,
-    { ok = true, revision = S.revision, nonce = S.nonce, scratch = scratch_state() },
+    { ok = true, revision = S.revision, nonce = S.nonce, changes_open = count_open_changes() },
     echo
   )
   return true
@@ -1077,10 +1212,10 @@ local function apply_request(seq, echo, op, args)
   if op == "type" then
     return begin_type(seq, echo, args)
   end
-  if op == "scratch" then
-    return apply_scratch(seq, echo, args)
+  if op == "handled" then
+    return apply_handled(seq, echo, args)
   end
-  return nil, "unknown_op", "ops are push, type and scratch"
+  return nil, "unknown_op", "ops are push, type and handled"
 end
 
 local function describe(op, args)
@@ -1093,12 +1228,8 @@ local function describe(op, args)
       ops.preview(args.text, 80)
     )
   end
-  if op == "scratch" then
-    return buf
-      .. "scratch ("
-      .. tostring(args.style or "bottom")
-      .. "): "
-      .. ops.preview(args.text, 80)
+  if op == "handled" then
+    return buf .. "handled " .. (args.all and "all" or ("#" .. tostring(args.id)))
   end
   return buf .. ops.preview(args.text, 80)
 end
@@ -1156,12 +1287,13 @@ local function process(seq, req)
     return true
   end
   S.last_seq = seq
-  if req.op ~= "push" and req.op ~= "type" and req.op ~= "scratch" then
-    reject("unknown_op", "ops are push, type and scratch")
+  if req.op ~= "push" and req.op ~= "type" and req.op ~= "handled" then
+    reject("unknown_op", "ops are push, type and handled")
     return true
   end
 
-  if S.mode == "review" then
+  -- review mode gates buffer writes only; `handled` is ledger state
+  if S.mode == "review" and (req.op == "push" or req.op == "type") then
     S.pending = { seq = seq, op = req.op, args = args, echo = echo }
     local shown = review.open({
       seq = seq,
@@ -1251,7 +1383,6 @@ local function on_lines(buf, _, tick, firstline, lastline, new_lastline)
     end)
   end
   local last_touched = math.max(lastline, new_lastline) - 1
-  mark_human_lines(buf, firstline, last_touched)
   write_snapshot(buf)
   write_state()
   redraw()
@@ -1270,7 +1401,6 @@ local function share_buffer(buf)
     return
   end
   S.buffers[buf] = true
-  S.human_marks[buf] = {}
   S.ticks[buf] = api.nvim_buf_get_changedtick(buf)
   api.nvim_buf_attach(buf, false, {
     on_lines = function(_, b, tick, firstline, lastline, new_lastline)
@@ -1286,10 +1416,20 @@ local function unshare_buffer(buf)
     return
   end
   S.buffers[buf] = nil
-  S.human_marks[buf] = nil
   S.ticks[buf] = nil
+  -- a closed buffer cannot be marked or acted on: its changes close silently
+  local closed = false
+  for _, ch in ipairs(S.changes) do
+    if ch.buf == buf and ch.open then
+      close_change(ch)
+      closed = true
+    end
+  end
+  if closed then
+    write_changes()
+  end
   if api.nvim_buf_is_valid(buf) then
-    for _, ns in ipairs({ S.ns, S.human_ns, S.anchor_ns, S.comment_ns }) do
+    for _, ns in ipairs({ S.ns, S.human_ns, S.anchor_ns }) do
       pcall(api.nvim_buf_clear_namespace, buf, ns, 0, -1)
     end
   end
@@ -1309,7 +1449,8 @@ end
 local function read_config()
   S.limits.push_bytes = vim.g.agent_type_max_push or S.limits.push_bytes
   S.limits.type_bytes = vim.g.agent_type_max_type or S.limits.type_bytes
-  S.limits.scratch_bytes = vim.g.agent_type_max_scratch or S.limits.scratch_bytes
+  S.limits.note_bytes = vim.g.agent_type_max_note or S.limits.note_bytes
+  S.limits.change_bytes = vim.g.agent_type_max_change or S.limits.change_bytes
   S.poll_ms = vim.g.agent_type_poll_ms or S.poll_ms
   S.notify_debounce_ms = vim.g.agent_type_notify_debounce_ms or S.notify_debounce_ms
   S.keep_responses = vim.g.agent_type_keep_responses or S.keep_responses
@@ -1334,7 +1475,7 @@ end
 local function write_agent_brief()
   local tool = tool_path()
   local session_dir = os.getenv("ATM_HOST_STATE") or S.dir
-  local mode_line = S.mode == "review" and "review (the human confirms every write)"
+  local mode_line = S.mode == "review" and "review (you confirm every write)"
     or "auto (writes apply directly)"
   local lines = {
     "# agent-type-with-me — live session",
@@ -1347,30 +1488,33 @@ local function write_agent_brief()
     "- session:    " .. session_dir,
     "- tool:       " .. tool,
     "",
-    "The human talks to you by typing a line that starts with `agent:` in any",
-    "buffer, or with :AgentTypeAsk. Either carries the text they marked, or the",
-    "line their cursor was on when nothing is marked. Work autonomously: read",
-    "the request, read the buffer, then change the buffer.",
+    "How to work here: LISTEN, judge, then act only when the human's change",
+    "is clearly directed at you.",
     "",
     "  " .. tool .. " wait                                # block until they edit or ask",
-    "  " .. tool .. " requests                            # what they asked (open first)",
-    "  " .. tool .. " buffers                             # the shared buffers",
+    "  " .. tool .. " changes                             # what they changed, not yet handled",
     "  " .. tool .. " cat [BUFFER]                        # live text, unsaved edits included",
-    "  " .. tool .. ' push --expect "<current text>" --text "<new text>"',
+    "  " .. tool .. " buffers                             # the shared buffers",
+    "  " .. tool .. " requests                            # what they marked and asked",
+    "  " .. tool .. ' push --expect "<current text>" --text "<new text>" [--note "why"]',
     "  " .. tool .. ' type "more words "                  # keep typing where a push ended',
-    "  " .. tool .. ' scratch --text "answer"            # answer panel; --text "" closes',
+    "  " .. tool .. " handled --id N | --all             # mark a change processed",
     "",
-    "push replaces text: `--expect` must appear exactly once in the buffer, or",
-    "once inside the request you pass with --request ID. The old text goes at",
-    "once, the new text is typed live. With several buffers open, add",
-    "--buffer <nr> (the number shown by `buffers`).",
-    "",
-    "Rules:",
+    "- Comments have no fixed style: the human just types. Read each change",
+    "  (atm changes, atm cat) and decide whether it asks something of you.",
+    "  When it is clear, do exactly that and nothing more; when it is not,",
+    "  keep listening instead of guessing. Reply by typing into the buffer,",
+    "  like any other edit.",
+    "- Every human change is unhandled until you act on it or mark it",
+    "  (`atm handled`). A push that replaces the changed text handles it.",
+    "- push replaces text: `--expect` must appear exactly once in the buffer,",
+    "  or once inside the request you pass with --request ID. The old text",
+    "  goes at once, the new text is typed live. With several buffers open,",
+    "  add --buffer <nr> (the number shown by `buffers`). A short --note",
+    "  (at most 80 chars) is flashed to the human while you write.",
     "- If a call fails, read its message: stale_text means the human edited",
     "  that text first; run cat and quote what is there now. interrupted_by_human",
     "  means they typed inside the text you were writing and it was undone.",
-    "- Answer questions in a scratch panel instead of editing text.",
-    '- Remove an `agent:` line once you handled it (push with --text "").',
     "- Never save or write files. Keep each write paragraph-sized.",
     "",
     "If you run the tool from another directory, pass --dir " .. session_dir,
@@ -1405,7 +1549,7 @@ function M.start(opts)
     vim.notify("agent_type: session already active", vim.log.levels.WARN)
     return false
   end
-  local mode = opts.mode or "review"
+  local mode = opts.mode or "auto"
   if mode ~= "auto" and mode ~= "review" then
     vim.notify("agent_type: mode must be 'auto' or 'review'", vim.log.levels.ERROR)
     return false
@@ -1453,8 +1597,9 @@ function M.start(opts)
   S.caret = nil
   S.buffers = {}
   S.ticks = {}
-  S.human_marks = {}
   S.requests = {}
+  S.changes = {}
+  S.last_note = nil
   S.last_request_buf = nil
   S.pending = nil
   S.pending_notify = nil
@@ -1462,17 +1607,16 @@ function M.start(opts)
   S.notify_count = 0
   S.started_at = util.now()
   S.interrupted = false
-  S.scratch = nil
   S.traffic = {}
   S.drip = nil
   rotate_nonce()
   util.write_file(dir .. "/notifications.jsonl", "")
   write_requests()
+  write_changes()
 
   S.ns = api.nvim_create_namespace("agent_type")
   S.human_ns = api.nvim_create_namespace("agent_type_human")
   S.anchor_ns = api.nvim_create_namespace("agent_type_anchor")
-  S.comment_ns = api.nvim_create_namespace("agent_type_comment")
   define_highlights()
 
   S.augroup = api.nvim_create_augroup("AgentType", { clear = true })
@@ -1530,13 +1674,27 @@ function M.start(opts)
   log_event("session_start", string.format("mode=%s buffers=%d", S.mode, shared))
   log_traffic(string.format("session started (%s), %d buffer(s) shared", S.mode, shared))
   log_notification("session_start", { mode = S.mode, buffers = shared })
+  -- one-time hint: teach the harnesses in this repo to listen, once
+  local hint = ""
+  if not os.getenv("ATM_HOST_REPO") then
+    local root = util.project_root(uv.cwd() or ".")
+    local wired = uv.fs_stat(root .. "/.mcp.json")
+      or uv.fs_stat(root .. "/.opencode/opencode.json")
+      or uv.fs_stat(root .. "/opencode.json")
+    if not wired then
+      hint = "\nagent mcp: run :AgentTypeMcp (or '"
+        .. tool
+        .. " install-mcp') to wire your harnesses"
+    end
+  end
   vim.notify(
     string.format(
-      "agent_type: live on %d buffer(s) (%s)\nagent briefing: %s/AGENT.md\nagent tool: %s",
+      "agent_type: live on %d buffer(s) (%s)\nagent briefing: %s/AGENT.md\nagent tool: %s%s",
       shared,
       S.mode,
       session_dir,
-      tool
+      tool,
+      hint
     )
   )
   return true
@@ -1595,18 +1753,10 @@ function M.stop(reason, opts)
   for _, buf in ipairs(shared_buffers()) do
     unshare_buffer(buf)
   end
-  local scratch_buf = S.scratch and S.scratch.buf or nil
-  local scratch_win_id = scratch_win()
-  if scratch_win_id then
-    pcall(api.nvim_win_close, scratch_win_id, true)
-  end
-  if scratch_buf and api.nvim_buf_is_valid(scratch_buf) then
-    pcall(api.nvim_buf_delete, scratch_buf, { force = true })
-  end
-  S.scratch = nil
   local dir = S.dir
   S.active = false
   S.interrupted = false
+  S.last_note = nil
   -- a stale briefing or buffer snapshot would mislead an agent
   util.unlink(dir .. "/AGENT.md")
   util.rmdir(dir .. "/buffers")
@@ -1637,23 +1787,73 @@ function M.set_mode(mode)
   return true
 end
 
--- :AgentTypeAsk [prompt] — send a request about the marked text (or, when
--- nothing is marked, the cursor line) without touching the buffer.
+-- :AgentTypeAsk [prompt] — send an explicit request about the marked text (or,
+-- when nothing is marked, the cursor line). Asking starts the session.
 function M.ask(prompt)
   if not S.active then
-    vim.notify("agent_type: no active session", vim.log.levels.WARN)
-    return false
+    if not M.start({ mode = "auto" }) then
+      return false
+    end
   end
   local buf = api.nvim_get_current_buf()
   if not S.buffers[buf] then
     vim.notify("agent_type: this buffer is not shared", vim.log.levels.WARN)
     return false
   end
-  local req = new_request(buf, "command", prompt or "", nil)
+  local req = new_request(buf, "command", prompt or "")
   announce_request(req)
   vim.notify(
     string.format("agent_type: request sent (%s)", req.region and "marked text" or "cursor line")
   )
+  return true
+end
+
+-- :AgentTypeMcp [claude|opencode|all] — one command for the whole setup:
+-- start the session (when none is running) and register the MCP for the
+-- harnesses this project already uses (.claude → claude, .opencode or an
+-- opencode.json → opencode, both when both are found). An argument picks.
+function M.mcp(arg)
+  arg = vim.trim(arg or "")
+  if not S.active and not M.start({ mode = "auto" }) then
+    return false
+  end
+  local root = vim.g.agent_type_mcp_root or util.project_root(uv.cwd() or ".")
+  local which = nil
+  if arg == "claude" or arg == "opencode" or arg == "all" then
+    which = arg
+  elseif arg ~= "" then
+    vim.notify("agent_type: harness must be claude, opencode or all", vim.log.levels.ERROR)
+    return false
+  else
+    local claude = uv.fs_stat(root .. "/.claude") or uv.fs_stat(root .. "/.mcp.json")
+    local opencode = uv.fs_stat(root .. "/.opencode")
+      or uv.fs_stat(root .. "/opencode.json")
+      or uv.fs_stat(root .. "/opencode.jsonc")
+    if claude and opencode then
+      which = "all"
+    elseif claude then
+      which = "claude"
+    elseif opencode then
+      which = "opencode"
+    end
+  end
+  if not which then
+    vim.notify(
+      "agent_type: no .claude or .opencode found in "
+        .. root
+        .. " — run with claude, opencode or all",
+      vim.log.levels.WARN
+    )
+    return false
+  end
+  -- the CLI of THIS plugin: it knows how to merge without clobbering
+  local cli = util.plugin_root() .. "/bin/atm"
+  local out = vim.fn.system({ cli, "install-mcp", "--root", root, "--harness", which })
+  if vim.v.shell_error ~= 0 then
+    vim.notify("agent_type: install-mcp failed: " .. vim.trim(out), vim.log.levels.ERROR)
+    return false
+  end
+  vim.notify("agent_type: mcp registered (" .. which .. ") in " .. root)
   return true
 end
 
@@ -1696,17 +1896,18 @@ function M.status()
       )
     )
   end
-  local scratch = o.scratch
-  local scr = "(none)"
-  if scratch then
-    scr = string.format("%s, %d lines: %s", scratch.style, scratch.lines, scratch.preview)
+  local note = o.note
+  local shown = "(none yet)"
+  if note then
+    shown = string.format("%s", note.text)
   end
   print(
     string.format(
-      "interrupted:  %s\nopen requests: %d\nscratch:      %s",
+      "interrupted:  %s\nopen requests: %d\nunhandled:    %d change(s)\nlast note:    %s",
       S.interrupted and "yes (the human typed inside the agent's text)" or "no",
       o.requests_open,
-      scr
+      o.changes_open,
+      shown
     )
   )
 end

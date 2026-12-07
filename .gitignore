@@ -7,3 +7,10 @@ __pycache__/
 .ruff_cache/
 
 # one-time sandbox configs are created in ${TMPDIR:-/tmp} at launch, never here
+
+# agent-harness wiring written by `atm install-mcp`: machine-local by design
+# (absolute paths to this machine's plugin clone), so every machine runs it
+# once and the files never enter git
+.mcp.json
+.claude/
+.opencode/

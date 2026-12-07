@@ -73,8 +73,8 @@ print(core.session_key(pathlib.Path("/workspace")))
 
 # ------------------------------------------------------------------- session
 t_start() {
-  start_nvim atm-t2 demo/README.md -c 'AgentTypeStart auto' || return 1
-  assert_eq "mode is auto" "auto" "$(atm status --json | jget mode)"
+  start_nvim atm-t2 demo/README.md -c 'AgentTypeStart' || return 1
+  assert_eq "default mode is auto (no confirmation in the way)" "auto" "$(atm status --json | jget mode)"
   assert_eq "revision starts at 0" "0" "$(atm status --json | jget revision)"
   assert_eq "the open buffer is shared" "[1] /workspace/demo/README.md" "$(atm buffers)"
   if [ "$(buffer)" = "$(cat demo/README.md)" ]; then
@@ -88,7 +88,11 @@ t_start() {
   assert_contains "briefing names the session dir" "$STATE" "$(cat "$STATE/AGENT.md")"
   assert_not_contains "briefing never talks about nonces" "nonce" "$(cat "$STATE/AGENT.md")"
   assert_contains "briefing teaches push" "push --expect" "$(cat "$STATE/AGENT.md")"
-  assert_contains "briefing explains agent: lines" "agent:" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing teaches listening" "wait" "$(cat "$STATE/AGENT.md")"
+  assert_contains "briefing teaches unhandled changes" "atm handled" "$(cat "$STATE/AGENT.md")"
+  assert_not_contains "briefing has no fixed comment style" "agent:" "$(cat "$STATE/AGENT.md")"
+  assert_not_contains "briefing dropped the scratch panel" "scratch" "$(cat "$STATE/AGENT.md")"
+  assert_eq "changes ledger starts empty" "" "$(atm changes)"
   stop_nvim atm-t2
 }
 
@@ -191,32 +195,59 @@ t_interrupt() {
 }
 
 # ---------------------------------------------- talking by typing in a buffer
-t_comment() {
-  start_nvim atm-t6 demo/README.md -c 'AgentTypeStart auto' || return 1
+t_changes() {
+  start_nvim atm-t6 demo/README.md -c 'AgentTypeStart' || return 1
+  # a typed comment — no marker, no fixed style — becomes an unhandled change
   remote atm-t6 ':1<CR>'
   remote atm-t6 'o'
-  remote atm-t6 '# agent: what is this file about?'
+  remote atm-t6 'can you tighten this intro?'
   remote atm-t6 '<Esc>'
-  wait_for "an agent: line becomes a request" 100 bash -c \
-    'bin/atm requests | grep -q "what is this file"'
-  local req
-  req="$(atm requests | head -1)"
-  assert_eq "request source is comment" "comment" "$(printf '%s' "$req" | jf source)"
-  assert_eq "request carries the prompt" "what is this file about?" "$(printf '%s' "$req" | jf prompt)"
-  assert_eq "request carries the comment line" "# agent: what is this file about?" \
-    "$(printf '%s' "$req" | jf comment.text)"
-  assert_eq "request carries the cursor line" "2" "$(printf '%s' "$req" | jf cursor.line)"
-  assert_eq "no mark, so no region" "None" "$(printf '%s' "$req" | jf region)"
-  assert_contains "request carries the buffer" "README.md" "$req"
-  assert_contains "request announced in the feed" '"kind": "human_request"' "$(atm notifications)"
+  wait_for "a typed line becomes an unhandled change" 100 bash -c \
+    'bin/atm changes | grep -q "tighten this intro"'
+  local change
+  change="$(atm changes | head -1)"
+  assert_eq "change carries the text" "can you tighten this intro?" "$(printf '%s' "$change" | jf text)"
+  assert_eq "change is open" "True" "$(printf '%s' "$change" | jf open)"
+  assert_contains "change carries the buffer" "README.md" "$change"
+  assert_eq "state counts unhandled changes" "1" "$(atm status --json | jget changes_open)"
+  assert_eq "no request was created (no fixed style needed)" "0" "$(atm requests | grep -c . || true)"
+  assert_contains "human_edit event references the change" '"change":' "$(atm notifications)"
 
-  # an ordinary line is not a message
-  remote atm-t6 ':2<CR>'
+  # typing more in the same line MERGES, it does not stack a second change
+  remote atm-t6 'A'
+  remote atm-t6 ' and make it sing'
+  remote atm-t6 '<Esc>'
+  wait_for "the merged change carries the full text" 100 bash -c \
+    'bin/atm changes | grep -q "make it sing"'
+  assert_eq "still one open change (merged)" "1" "$(atm changes | grep -c . || true)"
+
+  # the agent answers by replacing the changed text: that handles it
+  atm push --expect "can you tighten this intro? and make it sing" \
+    --text "The demo document that shows live agent collaboration." \
+    --note "tightening the intro" >"$ART/t6a.out" 2>&1
+  assert_eq "push replaced the comment" "0" "$?"
+  assert_contains "new text in the buffer" "live agent collaboration" "$(buffer)"
+  assert_not_contains "comment gone" "tighten this intro" "$(buffer)"
+  assert_eq "replacing the changed text handled it" "0" "$(atm changes | grep -c . || true)"
+  assert_eq "no unhandled changes left in state" "0" "$(atm status --json | jget changes_open)"
+  assert_eq "handled change still listed with --all" "1" "$(atm changes --all | grep -c . || true)"
+  assert_eq "handled change is closed" "False" "$(atm changes --all | head -1 | jf open)"
+  assert_contains "the note was flashed" "tightening the intro" "$(atm status --json)"
+
+  # an explicit handled: the agent read it, no action needed
+  remote atm-t6 ':5<CR>'
   remote atm-t6 'o'
   remote atm-t6 'just a note, not for the agent'
   remote atm-t6 '<Esc>'
-  sleep 1
-  assert_eq "ordinary lines create no request" "1" "$(atm requests | grep -c . || true)"
+  wait_for "second change recorded" 100 bash -c \
+    'bin/atm changes | grep -q "not for the agent"'
+  local id
+  id="$(atm changes | head -1 | jf id)"
+  atm handled --id "$id" --note "seen, no action needed" >"$ART/t6b.out" 2>&1
+  assert_eq "handled marks the change" "0" "$?"
+  assert_eq "nothing unhandled left" "0" "$(atm changes | grep -c . || true)"
+  assert_contains "handled note flashed" "seen, no action needed" "$(atm status --json)"
+  assert_contains "handled does not touch the buffer" "just a note, not for the agent" "$(buffer)"
   stop_nvim atm-t6
 }
 
@@ -286,19 +317,18 @@ t_buffers() {
 
 # --------------------------------------------- requests close when answered
 t_requests_close() {
-  start_nvim atm-t9 demo/README.md -c 'AgentTypeStart auto' || return 1
+  start_nvim atm-t9 demo/README.md -c 'AgentTypeStart' || return 1
   remote atm-t9 ':1<CR>'
-  remote atm-t9 'o'
-  remote atm-t9 '# agent: add an exclamation to the title'
+  remote atm-t9 'V'
   remote atm-t9 '<Esc>'
+  remote atm-t9 ':AgentTypeAsk add an exclamation to the title<CR>'
   wait_for "request recorded" 100 bash -c 'bin/atm requests | grep -q "exclamation"'
   assert_eq "the request id is its event number" "2" "$(atm requests | head -1 | jf id)"
-  # answer the request: replace title + request line in one write
-  atm push --expect $'# agent-type-with-me demo document\n# agent: add an exclamation to the title\n' \
-    --text $'# agent-type-with-me demo document!\n' >"$ART/t9a.out" 2>&1
-  assert_eq "one write replaces the title and the request line" "0" "$?"
+  # answer the request: the write that replaces the marked text closes it
+  atm push --expect "# agent-type-with-me demo document" \
+    --text "# agent-type-with-me demo document!" >"$ART/t9a.out" 2>&1
+  assert_eq "the write answers the marked request" "0" "$?"
   assert_contains "title changed" "demo document!" "$(line 1)"
-  assert_not_contains "answered agent: line removed" "# agent:" "$(buffer)"
   assert_eq "no open requests left" "0" "$(atm requests | grep -c . || true)"
   assert_eq "answered request still listed with --all" "1" "$(atm requests --all | grep -c .)"
   assert_eq "answered request is closed" "False" "$(atm requests --all | head -1 | jf open)"
@@ -328,8 +358,8 @@ t_requests_close() {
 
 # ------------------------------------------------------------- review prompt
 t_review() {
-  start_nvim atm-t10 demo/README.md -c 'AgentTypeStart' || return 1
-  assert_eq "default mode is review" "review" "$(atm status --json | jget mode)"
+  start_nvim atm-t10 demo/README.md -c 'AgentTypeStart review' || return 1
+  assert_eq "review mode is opt-in" "review" "$(atm status --json | jget mode)"
 
   atm push --expect "Hello from the human." --text "reviewed" --timeout 30 >"$ART/t10a.out" 2>&1 &
   local sub=$!
@@ -462,34 +492,37 @@ t_stop() {
   stop_nvim atm-t13c
 }
 
-# ------------------------------------------------------------- scratch panel
-t_scratch() {
-  start_nvim atm-t14 demo/README.md -c 'AgentTypeStart auto' || return 1
-  atm scratch --style bottom --text "answer: the --plain-errors flag is gone." >"$ART/t14a.out" 2>&1
-  assert_eq "scratch panel opened" "0" "$?"
-  local probe
-  probe="$(atm status --json | python3 -c 'import json,sys; s=json.load(sys.stdin).get("scratch") or {}; print((s.get("style") or "-"), (s.get("lines") or 0), "yes" if s.get("win") else "no")')"
-  assert_eq "scratch state (style lines win)" "bottom 1 yes" "$probe"
-  atm scratch --text "updated answer" >"$ART/t14b.out" 2>&1
-  assert_eq "scratch content updated in place" "0" "$?"
-  assert_contains "updated content visible" "updated answer" "$(atm status --json)"
-  atm scratch --text "" >"$ART/t14c.out" 2>&1
-  assert_eq "empty text closes the scratch" "0" "$?"
-  assert_eq "scratch gone from state" "None" "$(atm status --json | jget scratch)"
-  python3 - >"$ART/t14d.out" 2>&1 <<'EOF'
-import os
-import sys
+# ------------------------------------------------------- agent notes
+t_note() {
+  start_nvim atm-t14 demo/README.md -c 'AgentTypeStart' || return 1
+  atm push --expect "Hello from the human." --text "Hello from the agent." \
+    --note "saying hello back" >"$ART/t14a.out" 2>&1
+  assert_eq "write with a note" "0" "$?"
+  assert_eq "the note was flashed (published in state)" "saying hello back" \
+    "$(atm status --json | jf note.text)"
 
-sys.path.insert(0, "python")
-import atm_core as core
+  # notes are capped at 80 bytes, like everything else in the protocol
+  atm push --expect "Hello from the agent." --text "Hi." \
+    --note "$(python3 -c 'print("x" * 81)')" >"$ART/t14b.out" 2>&1
+  assert_eq "oversized note is refused" "1" "$?"
+  assert_contains "size limit reason" "too_large" "$(cat "$ART/t14b.out")"
+  assert_eq "note limit published in state" "80" \
+    "$(atm status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["limits"]["note_bytes"])')"
 
-try:
-    core.scratch(core.find_dir(os.environ["ATM_DIR"]), "x", style="diagonal")
-except core.AtmError as exc:
-    assert "bad_arg_style" in str(exc), exc
-    print("bad style refused")
-EOF
-  assert_eq "bad style refused by the plugin" "0" "$?"
+  # the handled op flashes its own note, and never touches the buffer
+  remote atm-t14 ':3<CR>'
+  remote atm-t14 'A'
+  remote atm-t14 ' (edited by the human)'
+  remote atm-t14 '<Esc>'
+  wait_for "the human's edit is an unhandled change" 100 bash -c \
+    'bin/atm changes | grep -q "edited by the human"'
+  local id
+  id="$(atm changes | head -1 | jf id)"
+  atm handled --id "$id" --note "read it, nothing to do" >"$ART/t14c.out" 2>&1
+  assert_eq "handled with a note" "0" "$?"
+  assert_contains "handled note flashed" "read it, nothing to do" "$(atm status --json)"
+  assert_eq "nothing unhandled left" "0" "$(atm changes | grep -c . || true)"
+  assert_contains "handled did not touch the buffer" "(edited by the human)" "$(buffer)"
   stop_nvim atm-t14
 }
 
@@ -576,7 +609,7 @@ t_typing_speed() {
 
 # ----------------------------------------------------- MCP server against live nvim
 t_mcp_live() {
-  start_nvim atm-t18 demo/README.md -c 'AgentTypeStart auto' || return 1
+  start_nvim atm-t18 demo/README.md -c 'AgentTypeStart' || return 1
   python3 - >"$ART/t18.out" <<'EOF'
 import json
 import subprocess
@@ -593,22 +626,32 @@ def call(i, name, arguments):
 
 calls = [
     json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+    json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
     call(1, "atm_buffers", {}),
-    call(2, "atm_push", {"expect": "Hello from the human.", "text": "via mcp"}),
+    call(2, "atm_push", {"expect": "Hello from the human.", "text": "via mcp", "note": "via mcp"}),
     call(3, "atm_cat", {"buffer": "README.md"}),
-    call(4, "atm_push", {"expect": "not there", "text": "x"}),
+    call(4, "atm_changes", {}),
+    call(5, "atm_handled", {"all": True, "note": "nothing pending"}),
+    call(6, "atm_push", {"expect": "not there", "text": "x"}),
 ]
 proc = subprocess.run(
     [sys.executable, str(repo / "bin" / "atm"), "mcp"],
     input="".join(c + "\n" for c in calls), capture_output=True, text=True, timeout=60,
 )
 replies = {json.loads(line)["id"]: json.loads(line) for line in proc.stdout.splitlines() if line.strip()}
-assert "atm_push" in replies[0]["result"]["instructions"], replies[0]
+info = replies[0]["result"]
+# the server teaches the agent to listen and judge, not just to write
+assert "Listen first, act second" in info["instructions"], info
+tools = {t["name"] for t in replies[9]["result"]["tools"]}
+assert tools == {"atm_status", "atm_buffers", "atm_cat", "atm_requests", "atm_changes",
+                 "atm_handled", "atm_push", "atm_type", "atm_wait"}, tools
 assert "README.md" in replies[1]["result"]["content"][0]["text"], replies[1]
 assert json.loads(replies[2]["result"]["content"][0]["text"])["ok"] is True, replies[2]
 assert "via mcp" in replies[3]["result"]["content"][0]["text"], replies[3]
-assert replies[4]["result"].get("isError") is True, replies[4]
-assert "stale_text" in replies[4]["result"]["content"][0]["text"], replies[4]
+assert "no open changes" in replies[4]["result"]["content"][0]["text"], replies[4]
+assert json.loads(replies[5]["result"]["content"][0]["text"])["ok"] is True, replies[5]
+assert replies[6]["result"].get("isError") is True, replies[6]
+assert "stale_text" in replies[6]["result"]["content"][0]["text"], replies[6]
 print("mcp live ok")
 EOF
   assert_eq "mcp tools drove the live buffer" "0" "$?"
@@ -617,7 +660,146 @@ EOF
   stop_nvim atm-t18
 }
 
-SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_comment t_ask t_buffers t_requests_close t_review t_wait t_undo t_stop t_scratch t_limits t_debug t_typing_speed t_mcp_live)
+# ------------------------------------------------- install-mcp (host side)
+t_install_mcp() {
+  say "install-mcp wires opencode & claude into the project root"
+  local root="$ART/mcp-root"
+  git init -q "$root"
+  bin/atm install-mcp --root "$root" >"$ART/t19a.out" 2>&1
+  assert_eq "install exit code" "0" "$?"
+  assert_contains "summary lists the claude project config" ".mcp.json" "$(cat "$ART/t19a.out")"
+  assert_contains "summary lists the opencode config" ".opencode/opencode.json" "$(cat "$ART/t19a.out")"
+  assert_contains "summary lists the claude allowlist" ".claude/settings.json" "$(cat "$ART/t19a.out")"
+  python3 - "$root" >"$ART/t19b.out" 2>&1 <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+mcp = json.loads((root / ".mcp.json").read_text())
+server = mcp["mcpServers"]["agent-type"]
+assert server["type"] == "stdio" and server["args"] == ["mcp"], server
+oc = json.loads((root / ".opencode" / "opencode.json").read_text())
+server = oc["mcp"]["servers"]["agent-type"]
+assert server["protocol"] == "legacy" and server["command"][1:] == ["mcp"], server
+settings = json.loads((root / ".claude" / "settings.json").read_text())
+assert "mcp__agent-type" in settings["permissions"]["allow"], settings
+print("configs ok")
+EOF
+  assert_eq "config contents verified" "0" "$?"
+  assert_contains "config verification evidence" "configs ok" "$(cat "$ART/t19b.out")"
+
+  # idempotent: an unrelated server survives a second install, nothing doubles
+  python3 - "$root" >>"$ART/t19b.out" 2>&1 <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+mcp = json.loads((root / ".mcp.json").read_text())
+mcp["mcpServers"]["other"] = {"command": "other-server"}
+(root / ".mcp.json").write_text(json.dumps(mcp, indent=2) + "\n")
+print("seeded")
+EOF
+  bin/atm install-mcp --root "$root" >"$ART/t19c.out" 2>&1
+  assert_eq "second install exit code" "0" "$?"
+  python3 - "$root" >"$ART/t19d.out" 2>&1 <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+mcp = json.loads((root / ".mcp.json").read_text())
+assert "other" in mcp["mcpServers"], mcp
+settings = json.loads((root / ".claude" / "settings.json").read_text())
+assert settings["permissions"]["allow"].count("mcp__agent-type") == 1, settings
+print("merge ok")
+EOF
+  assert_eq "merge verified" "0" "$?"
+  assert_contains "merge evidence" "merge ok" "$(cat "$ART/t19d.out")"
+}
+
+# --------------------------------- nvim-side session + mcp commands (docker)
+t_mcp_cmd() {
+  say ":AgentType starts, :AgentTypeMcp registers, :AgentTypeAsk auto-starts"
+
+  # (a) :AgentType — the short form — starts the session in auto mode
+  start_nvim atm-t20 demo/README.md -c 'AgentType' || return 1
+  assert_eq ":AgentType started the session" "auto" "$(atm status --json | jget mode)"
+
+  # (b) :AgentTypeMcp claude — session is up, registers claude only
+  remote atm-t20 ':lua vim.g.agent_type_mcp_root = "/state/mcp-claude"<CR>'
+  remote atm-t20 ':AgentTypeMcp claude<CR>'
+  wait_for "claude configs written" 100 test -f "$STATE/mcp-claude/.mcp.json"
+  assert_eq "claude settings written" "yes" \
+    "$([ -f "$STATE/mcp-claude/.claude/settings.json" ] && echo yes || echo no)"
+  assert_eq "opencode NOT written for harness claude" "no" \
+    "$([ -f "$STATE/mcp-claude/.opencode/opencode.json" ] && echo yes || echo no)"
+  python3 - "$STATE/mcp-claude" >"$ART/t20a.out" 2>&1 <<'EOF'
+import json
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+mcp = json.loads((root / ".mcp.json").read_text())
+server = mcp["mcpServers"]["agent-type"]
+assert server["args"] == ["mcp"] and server["command"].endswith("bin/atm"), server
+settings = json.loads((root / ".claude" / "settings.json").read_text())
+assert "mcp__agent-type" in settings["permissions"]["allow"], settings
+print("claude wiring ok")
+EOF
+  assert_eq "claude wiring verified" "0" "$?"
+  assert_contains "claude wiring evidence" "claude wiring ok" "$(cat "$ART/t20a.out")"
+  stop_nvim atm-t20
+
+  # (c) auto-detection: an .opencode dir (and nothing claude) -> opencode only
+  start_nvim atm-t20b demo/README.md -c 'AgentType' || return 1
+  mkdir -p "$STATE/mcp-oc/.opencode"
+  remote atm-t20b ':lua vim.g.agent_type_mcp_root = "/state/mcp-oc"<CR>'
+  remote atm-t20b ':AgentTypeMcp<CR>'
+  wait_for "opencode config written by detection" 100 \
+    test -f "$STATE/mcp-oc/.opencode/opencode.json"
+  assert_eq "claude NOT written by opencode detection" "no" \
+    "$([ -f "$STATE/mcp-oc/.mcp.json" ] && echo yes || echo no)"
+  stop_nvim atm-t20b
+
+  # (d) auto-detection: both markers -> both harnesses
+  start_nvim atm-t20c demo/README.md -c 'AgentType' || return 1
+  mkdir -p "$STATE/mcp-both/.claude" "$STATE/mcp-both/.opencode"
+  remote atm-t20c ':lua vim.g.agent_type_mcp_root = "/state/mcp-both"<CR>'
+  remote atm-t20c ':AgentTypeMcp<CR>'
+  wait_for "claude config written (both)" 100 test -f "$STATE/mcp-both/.mcp.json"
+  assert_eq "opencode config written too (both)" "yes" \
+    "$([ -f "$STATE/mcp-both/.opencode/opencode.json" ] && echo yes || echo no)"
+  stop_nvim atm-t20c
+
+  # (e) no marker and no argument: nothing is written
+  start_nvim atm-t20d demo/README.md -c 'AgentType' || return 1
+  mkdir -p "$STATE/mcp-none"
+  remote atm-t20d ':lua vim.g.agent_type_mcp_root = "/state/mcp-none"<CR>'
+  remote atm-t20d ':AgentTypeMcp<CR>'
+  sleep 1
+  assert_eq "nothing written without a marker or argument" "no" \
+    "$([ -f "$STATE/mcp-none/.mcp.json" ] || [ -f "$STATE/mcp-none/.opencode/opencode.json" ] && echo yes || echo no)"
+  stop_nvim atm-t20d
+
+  # (f) :AgentTypeAsk starts the session when none is running
+  rm -rf "$STATE"
+  mkdir -p "$STATE"
+  ALL_CONTAINERS+=("atm-t20f")
+  ATM_CONTAINER=atm-t20f "$REPO/sandbox/nvim-docker" nvim --headless demo/README.md \
+    --listen "$SOCK" >/dev/null 2>&1 &
+  NVIM_JOB=$!
+  wait_for "nvim up without a session" 100 test -S "$STATE/nvim.sock"
+  assert_eq "no session before the ask" "3" "$(atm status >/dev/null 2>&1; printf '%s' "$?")"
+  remote atm-t20f ':AgentTypeAsk is this the demo file?<CR>'
+  wait_for "the ask started the session" 100 bash -c 'bin/atm status >/dev/null 2>&1'
+  wait_for "the ask was recorded" 100 bash -c 'bin/atm requests | grep -q "demo file"'
+  assert_eq "the auto-started session runs in auto mode" "auto" "$(atm status --json | jget mode)"
+  stop_nvim atm-t20f
+}
+
+SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_requests_close t_review t_wait t_undo t_stop t_note t_limits t_debug t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd)
 for t in "${SCENARIOS[@]}"; do
   say ""
   say "=== $t ==="

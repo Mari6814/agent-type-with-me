@@ -6,7 +6,7 @@ local util = require("agent_type.util")
 
 local M = {}
 
-M.version = "0.2.0"
+M.version = "0.3.0"
 
 -- The directory this plugin was installed into (its bin/ holds the agent CLI).
 M.root = util.plugin_root()
@@ -33,6 +33,10 @@ end
 
 function M.ask(prompt)
   return session.ask(prompt)
+end
+
+function M.mcp(arg)
+  return session.mcp(arg)
 end
 
 function M.debug_toggle()

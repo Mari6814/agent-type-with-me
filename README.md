@@ -14,10 +14,11 @@ live, while I keep reading?
 
 This is that. I enable the session once; from then on the agent sees every
 buffer I have open, with my unsaved edits. I talk to it by **typing in the
-buffer**: a line such as `# agent: tighten this paragraph` is a message, and
-so is marking text and running `:AgentTypeAsk tighten this`. The agent reads
-the live buffer and types its changes word by word while I watch. It never
-writes the file — saving stays mine (`:w`).
+buffer** — any comment, no marker, no fixed style — or by marking text and
+running `:AgentTypeAsk tighten this` when I want to be explicit. The agent
+listens for my changes, reads them, and when it is clear what I mean it
+types its answer or edit right into the buffer, word by word while I watch.
+It never writes the file — saving stays mine (`:w`).
 
 ![showcase](demo/recording.gif)
 
@@ -25,8 +26,8 @@ writes the file — saving stays mine (`:w`).
 the request, replaces the marked text — the old text goes at once, the new
 text streams in live — and while it still types you already mark the Flags
 section and ask the next change. At the end you ask a *question* instead
-("where else is the --plain-errors flag referenced?") and the agent answers
-in a scratch panel rather than touching the text. The file on disk is
+("where else is the --plain-errors flag referenced?") and the agent types
+the answer into the buffer, right below your text. The file on disk is
 untouched. Re-record with `make record`.*
 
 Typing inside the text the agent is writing is the close-up kept out of the
@@ -39,14 +40,14 @@ tries again (re-record with `make record-interrupt`).
 - gutter **`A`** + right-aligned **`@agent`** — where the agent will type next
 - gutter **`»`** + shaded lines + a label like **`@agent typing 5-6`** — the
   text the agent is writing right now
-- gutter **`•`** + amber tint on your lines — **your changes the agent has
-  not processed yet**; they clear when the agent's next write completes
+- gutter **`•`** + amber tint on your lines — **your unhandled changes**;
+  they clear when the agent acts on them or acknowledges them, never on save
 - **`@agent (interrupted)`** in red — you typed **inside the text the agent
   was writing**: that write was stopped and undone (your keystrokes stay),
   and the agent must re-read before continuing. Typing anywhere else never
   blocks you.
-- a **scratch panel** the agent opens to **answer a question** instead of
-  editing text (it replies there and removes your `agent:` line)
+- a short **agent note** in the message area — what the agent is doing,
+  shown briefly with every write (`--note`, at most 80 characters)
 - `:AgentTypeDebug` — **opt-in** side panel with the live protocol traffic:
   what the agent sends and what nvim answers. Closed and absent by default
 
@@ -75,23 +76,42 @@ That is the whole install, and all of it is tracked: lazy pins the commit in
 copies or symlinks elsewhere. To work on a local checkout instead, use
 `{ "Mari6814/agent-type-with-me", dev = true }` and put its `bin/` on `PATH`.
 
+Once per repository, wire your agent harnesses in. From inside nvim it is
+one command: `:AgentTypeMcp` starts the session (when none is running) and
+registers the MCP for the harnesses this project already uses — `.claude`
+or `.mcp.json` means claude, `.opencode` or an `opencode.json` means
+opencode, both when both exist; pass `claude`, `opencode` or `all` to
+choose yourself. From a shell, `atm install-mcp [--harness claude|opencode|all]`
+does the same. Either way the configs land in the git root — `.mcp.json`
+and a tool allowlist for claude code, `.opencode/opencode.json` for
+opencode — each pointing at this plugin's `atm`, started from the project
+root so the agent is scoped to this project's session automatically.
+Idempotent; unrelated config is preserved. The written files hold absolute
+paths for this machine, so they are gitignored: every machine runs the
+command once.
+
 ## Using it
 
 Human side:
 
 | command                      | what it does                                              |
 | ---------------------------- | --------------------------------------------------------- |
-| `:AgentTypeStart [auto]`     | share every normal buffer; `auto` applies writes directly |
-| `:AgentTypeAsk [prompt]`     | send a request about the **marked text** (or the cursor line) |
+| `:AgentType [auto\|review]`  | start a session — the short form of `:AgentTypeStart`     |
+| `:AgentTypeMcp [harness]`   | start a session **and** register the MCP (see below)      |
+| `:AgentTypeAsk [prompt]`     | ask about the **marked text** (or the cursor line); starts the session |
 | `:AgentTypeMode auto`        | switch between review/auto                                |
-| `:AgentTypeStatus`           | shared buffers, open requests, scratch panel              |
+| `:AgentTypeStatus`           | shared buffers, open requests, unhandled changes          |
 | `:AgentTypeStop`             | end the session; undoes a write still in progress (`!` keeps it) |
 
-Start a session, then tell your agent to read the briefing whose path the
-start message shows:
+Start a session, then tell your agent in the other window that it has
+started. With `atm install-mcp` run once, the agent's harness already knows
+the tool and the workflow — the MCP instructions teach it to listen for your
+changes and act only when they are clearly directed at it. The start message
+also shows where the briefing lives for anything else:
 
 ```
 agent_type: live on 3 buffer(s) (auto)
+agent mcp: run :AgentTypeMcp (or 'atm install-mcp') to wire your harnesses
 agent briefing: /tmp/type-with-me/my-project-1a2b3c4d/AGENT.md
 agent tool: atm
 ```
@@ -99,12 +119,14 @@ agent tool: atm
 The briefing is written for the agent: what it can do, the commands, and the
 rules. After that you just edit and talk:
 
-- **`agent:` lines.** Type a line that starts with `agent:` (after optional
-  comment characters such as `#`, `//` or `<!--`) in any shared buffer, for
-  example `# agent: is this section still accurate?`. It becomes a request
-  the moment you stop typing; the agent answers and removes the line.
+- **Just type.** Comments have no fixed style: write "can you tighten this
+  paragraph?" on the paragraph, and the moment you stop typing it is an
+  unhandled change the agent reads. If it is clear what to do, the agent
+  does exactly that — the answer or edit arrives in the buffer — and the
+  mark clears. If it is not, the agent keeps listening.
 - **Mark and ask.** Mark text (`V`, `vip`, …) and run `:AgentTypeAsk rewrite
-  this tighter`. The request carries the marked text and where it is.
+  this tighter` when you want to be explicit. The request carries the
+  marked text and where it is.
 - **Just point.** Run `:AgentTypeAsk` without a mark and the request carries
   the line your cursor was on.
 
@@ -112,13 +134,14 @@ Agent side — `atm`, from any directory of the project:
 
 ```sh
 atm wait                                  # block until you edit, ask, answer or stop
-atm requests                              # what you asked, newest last (open ones only)
-atm buffers                               # the shared buffers
+atm changes                               # your edits, not yet handled (with their text)
 atm cat [BUFFER]                          # live buffer text, unsaved edits included
-atm push --expect "<current text>" --text "<new text>"
+atm buffers                               # the shared buffers
+atm requests                              # what you marked and asked
+atm push --expect "<current text>" --text "<new text>" [--note "what I do"]
 atm type "more words "                    # keep typing where the last push ended
-atm scratch --text "an answer"            # answer panel (--text "" closes it)
-atm status                                # mode, buffers, open requests
+atm handled --id N | --all                # mark a change read (no action needed)
+atm status                                # mode, buffers, unhandled changes
 ```
 
 **Text is the address.** The agent never sends a position. A push quotes the
@@ -126,7 +149,7 @@ text it wants to replace, and the text it wants there instead:
 
 ```sh
 atm push --expect "Errors come back as plain text." --text "Errors come back as JSON."
-atm push --expect "# agent: is this section still accurate?\n" --text ""   # remove a handled line
+atm handled --id 3                        # read it, no action needed
 ```
 
 - The quoted text must appear **exactly once** in the buffer. It is removed
@@ -158,15 +181,20 @@ let g:agent_type_typing_ms = 25        " ms per character
 let g:agent_type_typing_cap_ms = 700   " no write takes longer than this
 let g:agent_type_max_push = 4000       " bytes per push (--expect and --text)
 let g:agent_type_max_type = 200        " bytes per atm type
-let g:agent_type_max_scratch = 4000    " bytes in the answer panel
+let g:agent_type_max_note = 80         " bytes per --note flashed in the message area
+let g:agent_type_max_change = 4000     " bytes stored per change in the ledger
 ```
 
-### MCP, if you want it
+### MCP, wired in for your harness
 
 `atm mcp` serves the same commands over MCP (stdio): one tool per command
-(`atm_wait`, `atm_requests`, `atm_push`, …), each running the very code the
-binary runs. Register it with your harness yourself if you prefer native
-tools; the session starts and stops with nvim either way.
+(`atm_wait`, `atm_changes`, `atm_handled`, `atm_push`, …), each running the
+very code the binary runs. Its handshake instructions teach the agent the
+workflow: listen with `atm_wait`, read your unhandled changes, judge
+whether they are directed at it, act only when clear, reply in the buffer.
+Run `atm install-mcp` once per repository and both opencode and claude code
+pick it up automatically — started from the project root, so the agent is
+scoped to the right session with no `--dir`:
 
 ```json
 { "mcpServers": { "agent-type": { "command": "/path/to/bin/atm", "args": ["mcp"] } } }
