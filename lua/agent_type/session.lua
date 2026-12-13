@@ -1111,6 +1111,18 @@ local function stop_timer(d)
   end
 end
 
+-- Every piece of one write joins the undo block the previous piece
+-- started, so nvim's own `u` takes back the whole write — but only when no
+-- human edit landed since that piece (changedtick unchanged), or undojoin
+-- would glue agent pieces onto the human's own undo block.
+local function join_undo(d)
+  if d.tick == nil or api.nvim_buf_get_changedtick(d.buf) == d.tick then
+    pcall(api.nvim_buf_call, d.buf, function()
+      vim.cmd("undojoin")
+    end)
+  end
+end
+
 -- Insert `piece` at the end of the agent's block (just before its right
 -- anchor, inside the claimed region).
 local function insert_piece(d, piece)
@@ -1120,15 +1132,7 @@ local function insert_piece(d, piece)
   end
   local lines = ops.split_lines(piece)
   if d.fresh then
-    -- every piece of one write joins the undo block the previous piece
-    -- started, so nvim's own `u` takes back the whole write — but only when
-    -- no human edit landed since that piece (changedtick unchanged), or
-    -- undojoin would glue agent pieces onto the human's own undo block
-    if d.tick == nil or api.nvim_buf_get_changedtick(d.buf) == d.tick then
-      pcall(api.nvim_buf_call, d.buf, function()
-        vim.cmd("undojoin")
-      end)
-    end
+    join_undo(d)
   end
   S.applying = d.buf
   local ok, err = set_text_keeping_views(d.buf, p[1], p[2], p[1], p[2], lines)
@@ -1173,8 +1177,15 @@ local function undo_write(d)
   local lines = lines_of(buf)
   local now_text = ops.range_text(lines, lp, rp)
   local expected, restored
-  if region then
-    expected = (d.region_prefix or "") .. d.typed .. (d.region_suffix or "")
+  if region and region.kind == "insert" then
+    -- zero-width claim: the span is exactly what was typed at the point
+    expected = d.typed
+    restored = ""
+  elseif region then
+    expected = (d.region_prefix or "")
+      .. (d.old_remaining or "")
+      .. d.typed
+      .. (d.region_suffix or "")
     restored = (d.region_prefix or "") .. d.expect .. (d.region_suffix or "")
   else
     expected = d.typed
@@ -1329,7 +1340,52 @@ local drip_tick -- forward declaration: the timer reschedules it
 -- One paced piece of the write lands; the last piece finishes it. Pieces
 -- are cut on character boundaries: a byte-split piece would put invalid
 -- UTF-8 into the snapshot/state mid-write and poison every reader.
+-- One removal step after the new text is fully typed: delete the first line
+-- (or the rest, for a mid-line quote) of the old text, from the front, so
+-- the old block shrinks line by line instead of vanishing at once.
+local function remove_old_step(d)
+  if d.old_remaining == "" then
+    finish_write(d)
+    return
+  end
+  local lp = mark_pos(d.buf, d.old_left)
+  if not lp then
+    stop_write(d, "internal_error", "old-text anchor lost", true)
+    return
+  end
+  local lines = lines_of(d.buf)
+  local start_off = ops.pos_to_offset(lines, lp[1], lp[2])
+  local cut = d.old_remaining:find("\n", 1, true) or #d.old_remaining
+  local chunk = d.old_remaining:sub(1, cut)
+  local ep = ops.offset_to_pos(lines, start_off + #chunk)
+  if d.fresh then
+    join_undo(d)
+  end
+  S.applying = d.buf
+  local ok, werr = set_text_keeping_views(d.buf, lp[1], lp[2], ep[1], ep[2], {})
+  S.applying = nil
+  if not ok then
+    stop_write(d, "internal_error", tostring(werr), true)
+    return
+  end
+  d.old_remaining = d.old_remaining:sub(cut + 1)
+  d.tick = api.nvim_buf_get_changedtick(d.buf)
+  S.ticks[d.buf] = d.tick
+  write_snapshot(d.buf)
+  write_state()
+  redraw()
+  if d.old_remaining == "" then
+    finish_write(d)
+  else
+    d.timer:start(d.interval, 0, vim.schedule_wrap(drip_tick))
+  end
+end
+
 local function drip_step(d)
+  if d.pos > #d.chars then
+    remove_old_step(d)
+    return
+  end
   local take = math.min(d.chunk, #d.chars - d.pos + 1)
   local piece = table.concat(d.chars, "", d.pos, d.pos + take - 1)
   local err = insert_piece(d, piece)
@@ -1342,7 +1398,7 @@ local function drip_step(d)
   write_snapshot(d.buf)
   write_state()
   redraw()
-  if d.pos > #d.chars then
+  if d.pos > #d.chars and d.old_remaining == "" then
     finish_write(d)
     return
   end
@@ -1362,33 +1418,47 @@ drip_tick = function()
   end
 end
 
--- Type `d.text` into the block bounded by d.left/d.right. Empty text (a pure
--- deletion) completes at once; everything else is paced so the human sees
--- the agent type: g:agent_type_typing_ms per character, one write never
--- longer than g:agent_type_typing_cap_ms.
+-- Type `d.text` after the old text, then remove the old text line by line.
+-- Everything is paced so the human sees the agent work:
+-- g:agent_type_typing_ms per character, one write never longer than
+-- g:agent_type_typing_cap_ms (removal steps ride the same timer interval).
 local function start_write(d)
   flash_note(d.note)
   d.typed = ""
   d.pos = 1
   d.chars = util.utf8_chars(d.text)
-  if S.typing_ms <= 0 or #d.chars <= 1 then
+  if S.typing_ms <= 0 then
+    -- unpaced (tests/scripts): apply everything now
+    S.drip = d -- stop_write must be able to find (and answer for) this write
     if #d.text > 0 then
-      S.drip = d -- stop_write must be able to find (and answer for) this write
       local err = insert_piece(d, d.text)
       if err then
         stop_write(d, "internal_error", err, true)
         return
       end
       d.typed = d.text
-      S.drip = nil
     end
+    if d.old_remaining ~= "" then
+      local lp = mark_pos(d.buf, d.old_left)
+      if lp then
+        local lines = lines_of(d.buf)
+        local so = ops.pos_to_offset(lines, lp[1], lp[2])
+        local ep = ops.offset_to_pos(lines, so + #d.old_remaining)
+        S.applying = d.buf
+        set_text_keeping_views(d.buf, lp[1], lp[2], ep[1], ep[2], {})
+        S.applying = nil
+        d.old_remaining = ""
+      end
+    end
+    S.drip = nil
     finish_write(d)
     return
   end
   local duration = math.min(#d.chars * S.typing_ms, S.typing_cap_ms)
-  local steps = math.min(#d.chars, math.max(1, math.floor(duration / S.typing_ms)))
-  d.chunk = math.ceil(#d.chars / steps)
-  d.interval = duration / steps
+  local steps =
+    math.max(1, math.min(math.max(1, #d.chars), math.max(1, math.floor(duration / S.typing_ms))))
+  d.chunk = math.max(1, math.ceil(#d.chars / steps))
+  d.interval = #d.chars > 0 and duration / steps or S.typing_ms
   d.timer = uv.new_timer()
   S.drip = d
   write_state() -- writing = true: reads wait until this write is done
@@ -1500,24 +1570,18 @@ local function begin_push(id, args)
     from = hits[1]
     to = from + #args.expect
   end
-  -- the border's expected shape while typing: prefix + typed + suffix
+  -- the border's expected shape while typing:
+  -- prefix + old (shrinking) + typed (growing) + suffix
   local claim_text = text:sub(claim_from + 1, claim_to)
   local prefix = claim_text:sub(1, from - claim_from)
   local suffix = claim_text:sub(to - claim_from + 1)
   local sp, ep = ops.offset_to_pos(lines, from), ops.offset_to_pos(lines, to)
-  local removed = false
-  if region.kind ~= "insert" then
-    S.applying = buf
-    local ok, werr = set_text_keeping_views(buf, sp[1], sp[2], ep[1], ep[2], { "" })
-    S.applying = nil
-    if not ok then
-      return nil, "internal_error", tostring(werr)
-    end
-    removed = true
-    S.ticks[buf] = api.nvim_buf_get_changedtick(buf)
-  end
+  -- The old text is NOT deleted up front: it stays readable while the new
+  -- text is typed right after it, then the old lines are removed one by
+  -- one. `left` brackets the old text (and later the typed text), `right`
+  -- follows the text typed so far.
   local left = api.nvim_buf_set_extmark(buf, S.anchor_ns, sp[1], sp[2], { right_gravity = false })
-  local right = api.nvim_buf_set_extmark(buf, S.anchor_ns, sp[1], sp[2], {})
+  local right = api.nvim_buf_set_extmark(buf, S.anchor_ns, ep[1], ep[2], {})
   region.status = "editing"
   region.expect = region.kind == "insert" and "" or args.expect
   region.drip_left, region.drip_right = left, right
@@ -1530,13 +1594,16 @@ local function begin_push(id, args)
     expect = region.expect,
     left = left,
     right = right,
+    old_left = left,
+    old_remaining = region.kind == "insert" and "" or args.expect,
+    phase = "typing",
     region = region,
     region_prefix = prefix,
     region_suffix = suffix,
     notifications_after = S.notify_count,
     note = args.note,
     tick = api.nvim_buf_get_changedtick(buf),
-    fresh = removed, -- the removal above opened this write's undo block
+    fresh = false,
   })
   return true
 end
@@ -2114,7 +2181,11 @@ local function on_lines(buf, _, tick, firstline, lastline, new_lastline)
     if d.region then
       local rtext = region_text(d.region)
       local prefix, suffix = d.region_prefix or "", d.region_suffix or ""
-      border_ok = rtext == (prefix .. d.typed .. suffix)
+      if d.region.kind == "insert" then
+        border_ok = block_text(d) == d.typed
+      else
+        border_ok = rtext == (prefix .. (d.old_remaining or "") .. d.typed .. suffix)
+      end
     else
       border_ok = block_text(d) == d.typed
     end
