@@ -444,14 +444,25 @@ def release(d: Path, claim_id: int, *, timeout: float | None = None) -> dict[str
     return raise_on_reject(submit(d, "release", {"claim": int(claim_id)}, timeout=timeout))
 
 
-def consume(d: Path, change_id: int, *, timeout: float | None = None) -> dict[str, Any]:
-    """Take an ask in: delete that change, never edit its text.
+def consume(
+    d: Path, change_id: int, *, expect: str | None = None, timeout: float | None = None
+) -> dict[str, Any]:
+    """Take an input in and open the turn in which to act on it.
 
-    The change must carry a :AgentType prompt. This is the one
-    delete-without-edit — the step between reading an ask and claiming a
-    region to act on it.
+    The whole change is consumed, or only the part quoted with `expect`
+    (which must appear exactly once in the change text); the rest stays on
+    offer. A consumed part is never offered again. Inside the turn the
+    agent may claim several areas or send one note.
     """
-    return raise_on_reject(submit(d, "consume", {"id": int(change_id)}, timeout=timeout))
+    args: dict[str, Any] = {"id": int(change_id)}
+    if expect is not None:
+        args["expect"] = expect
+    return raise_on_reject(submit(d, "consume", args, timeout=timeout))
+
+
+def end_turn(d: Path, *, timeout: float | None = None) -> dict[str, Any]:
+    """Close the step's turn; refused while the consumed input is unhandled."""
+    return raise_on_reject(submit(d, "turn", {}, timeout=timeout))
 
 
 def _check_note_text(note: object) -> None:

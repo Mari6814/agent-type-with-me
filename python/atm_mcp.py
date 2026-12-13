@@ -73,9 +73,12 @@ tools read them and type into them.
    style: judge whether a change is meant
    for you — an instruction, a question, a note about the text — or just
    the human writing. When a change carries a prompt (an ask) and is meant
-   for you, take it in with atm_consume first: that deletes the ask entry
-   and never edits its text — the text stays in the buffer until you edit
-   it via a fresh claim. Then decide whether you need to edit at all.
+   for you, act on it inside a turn: atm_consume takes the input in (a
+   :AgentType prompt opens a turn by itself). Consuming never edits text,
+   and can quote only the part meant for you with expect — the rest stays
+   on offer. One consume permits several claims or one note, in the same
+   step; atm_wait ends the step and refuses while the turn is unfulfilled.
+   Then decide whether you need to edit at all.
 4. Act only when it is clear what to do, and do exactly that — only inside
    a region you claimed: atm_claim quotes current text (exactly once;
    insert_after claims the point right after it — include a leading newline
@@ -273,12 +276,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_consume",
-        "description": "Take an ask in: delete that change (the one carrying a "
-        ":AgentType prompt) without editing its text. Do this before claiming "
-        "a region to act on it.",
+        "description": "Take an input in: the whole change, or only the part "
+        "quoted in `expect` (the rest stays on offer). This opens the turn in "
+        "which you claim areas or send one note. Do this before claiming.",
         "inputSchema": {
             "type": "object",
-            "properties": {"id": {"type": "integer"}, "timeout": {"type": "number"}, "dir": _DIR},
+            "properties": {
+                "id": {"type": "integer"},
+                "expect": {"type": "string"},
+                "timeout": {"type": "number"},
+                "dir": _DIR,
+            },
             "required": ["id"],
         },
     },

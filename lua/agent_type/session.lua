@@ -63,6 +63,7 @@ local S = {
   last_note = nil, -- {text, at}: the last note flashed to the human
   limits = { push_bytes = 4000, note_bytes = 80, change_bytes = 4000 },
   claim_ttl_ms = 600000, -- an unwritten claim expires after 10 minutes
+  turn_ttl_ms = 600000, -- an unused consume turn expires after 10 minutes
   poll_ms = 50,
   notify_debounce_ms = 400,
   notify_hard_cap_ms = 2000,
@@ -344,6 +345,114 @@ local function count_unread_changes()
   return unread
 end
 
+-- ------------------------------------------------------------------ turns
+-- A turn is the permit to claim/note, opened by consuming an input: either
+-- explicitly (atm consume) or automatically when the human sends
+-- :AgentType <prompt> (the prompt counts as consumed even though it is not
+-- buffer text). One turn is open at a time; claims/notes are only accepted
+-- inside it, and a new consume requires the open turn to be satisfied
+-- (at least one claim or one note). `atm wait` closes the turn (end of step).
+
+local function turn_fulfilled(t)
+  return t ~= nil and (t.claims > 0 or t.noted)
+end
+
+local function turn_obj(t)
+  if not t then
+    return nil
+  end
+  return {
+    id = t.id,
+    source = t.source,
+    change = t.change,
+    buffer = t.buffer,
+    prompt = t.prompt,
+    first = t.first,
+    last = t.last,
+    at = t.at,
+    claims = t.claims,
+    noted = t.noted,
+    fulfilled = turn_fulfilled(t),
+  }
+end
+
+local function clear_turn_marks()
+  local t = S.turn
+  if not t then
+    return
+  end
+  local buf = t.buffer and t.buffer.nr
+  if t.marks and buf and api.nvim_buf_is_valid(buf) then
+    for _, mid in ipairs(t.marks) do
+      pcall(api.nvim_buf_del_extmark, buf, S.human_ns, mid)
+    end
+  end
+  t.marks = {}
+end
+
+-- The "agent got it, is deciding" mark: a distinct sign on the turn's lines
+-- until its first claim or note.
+local function mark_turn()
+  local t = S.turn
+  if not t or turn_fulfilled(t) then
+    return
+  end
+  local buf = t.buffer and t.buffer.nr
+  if not buf or not api.nvim_buf_is_valid(buf) then
+    return
+  end
+  t.marks = t.marks or {}
+  for row = (t.first or 1) - 1, (t.last or t.first or 1) - 1 do
+    local ok, mid = pcall(api.nvim_buf_set_extmark, buf, S.human_ns, row, 0, {
+      end_row = row,
+      end_col = 0,
+      sign_text = "…",
+      sign_hl_group = "AgentTypeSignProcessing",
+      priority = 105,
+    })
+    if ok then
+      t.marks[#t.marks + 1] = mid
+    end
+  end
+end
+
+local function open_turn(source, ch, prompt)
+  S.turn_seq = (S.turn_seq or 0) + 1
+  S.turn = {
+    id = S.turn_seq,
+    source = source,
+    change = ch and ch.id or nil,
+    buffer = ch and ch.buffer or buffer_obj(api.nvim_get_current_buf()),
+    prompt = prompt,
+    first = ch and ch.first or nil,
+    last = ch and ch.last or nil,
+    at = util.now(),
+    opened_ms = uv.now(),
+    claims = 0,
+    noted = false,
+    marks = {},
+  }
+  mark_turn()
+  return S.turn
+end
+
+local function close_turn()
+  clear_turn_marks()
+  S.turn = nil
+end
+
+-- Claims and notes live inside a turn: without one there is nothing the
+-- agent was asked to act on.
+local function demand_turn()
+  if not S.turn then
+    return nil,
+      "consume_required",
+      "consume the human's input first (atm consume --id N; "
+        .. "a :AgentType prompt opens a turn by itself)"
+  end
+  return S.turn
+end
+
 local region_obj -- forward declaration (region helpers live below, with drawing)
 local decide_pending -- forward declaration (defined with approve/undo, used by on_lines)
 
@@ -376,6 +485,7 @@ local function state_obj()
     edits_pending = pending,
     interrupted = S.interrupted,
     note = S.last_note,
+    turn = turn_obj(S.turn),
     limits = S.limits,
     typing_ms = S.typing_ms,
     typing_cap_ms = S.typing_cap_ms,
@@ -611,6 +721,19 @@ local function mark_read(ch)
   return true
 end
 
+-- The change text still on offer: parts the agent already consumed are
+-- taken out (the buffer keeps them; only the ledger forgets them).
+local function visible_change_text(ch)
+  local text = ch.text or ""
+  for _, part in ipairs(ch.consumed or {}) do
+    local i = text:find(part, 1, true)
+    if i then
+      text = text:sub(1, i - 1) .. text:sub(i + #part)
+    end
+  end
+  return text
+end
+
 local function change_obj(ch)
   local first, last = change_region(ch.buf, ch)
   local o = {
@@ -618,7 +741,7 @@ local function change_obj(ch)
     buffer = ch.buffer,
     first = first or ch.first,
     last = last or ch.last,
-    text = ch.text,
+    text = visible_change_text(ch),
     prompt = ch.prompt,
     unread = ch.unread,
     version = ch.version,
@@ -627,7 +750,7 @@ local function change_obj(ch)
   if ch.read_at then
     o.read_at = ch.read_at
   end
-  if ch.consumed then
+  if ch.consumed or ch.consumed_all then
     o.consumed = true
   end
   return o
@@ -1614,6 +1737,10 @@ end
 -- region); with insert_after it is a zero-width point just after the quoted
 -- text, for typing an answer below a line. Claiming changes no buffer text.
 local function begin_claim(id, args)
+  local turn, terr, tdetail = demand_turn()
+  if not turn then
+    return nil, terr, tdetail
+  end
   if type(args.expect) ~= "string" then
     return nil, "bad_arg_expect", "quote the text to claim with --expect"
   end
@@ -1778,6 +1905,9 @@ local function begin_claim(id, args)
   mark_region(region)
   write_state()
   log_event("claim", string.format("region=%d buf=%d kind=%s", region.id, buf, region.kind))
+  turn.claims = turn.claims + 1
+  clear_turn_marks()
+  write_state()
   respond(id, {
     ok = true,
     revision = S.revision,
@@ -1806,13 +1936,18 @@ local function apply_release(id, args)
   return true
 end
 
--- consume: the agent took an ask in — its prompt is deleted, never its
--- text. The change itself stays (it may also carry typed edits, and other
--- merged prompts must survive), marked read: consumed is the one
--- delete-without-edit, and any editing afterwards goes through a claim.
+-- consume: take an input in. The whole change (or only the part quoted with
+-- --expect) counts as consumed: its prompt moves into the new turn, the
+-- consumed part is never offered again, and the turn is the permit to claim
+-- N areas or send one note. One turn at a time.
 local function apply_consume(id, args)
   if type(args.id) ~= "number" then
     return nil, "bad_arg_id", "pass the change id (see atm changes)"
+  end
+  if S.turn and not turn_fulfilled(S.turn) then
+    return nil,
+      "turn_open",
+      "the open turn is not satisfied yet: claim at least one area or send a note first"
   end
   local ch = nil
   for _, c in ipairs(S.changes) do
@@ -1821,26 +1956,71 @@ local function apply_consume(id, args)
       break
     end
   end
-  if not ch or not ch.prompt then
-    return nil,
-      "no_such_ask",
-      "change " .. tostring(args.id) .. " carries no :AgentType prompt (see atm changes)"
+  if not ch then
+    return nil, "no_such_change", "change " .. tostring(args.id) .. " is not open (see atm changes)"
   end
+  if ch.consumed_all then
+    return nil, "already_consumed", "change " .. tostring(args.id) .. " was already consumed"
+  end
+  if args.expect ~= nil then
+    if type(args.expect) ~= "string" or args.expect == "" then
+      return nil, "bad_arg_expect", "quote the part to consume with --expect"
+    end
+    local visible = visible_change_text(ch)
+    local _, count = visible:gsub(vim.pesc(args.expect), "")
+    if count == 0 then
+      return nil, "stale_text", "that part is not (or no longer) in the change; run atm changes"
+    end
+    if count > 1 then
+      return nil, "ambiguous_text", "that part appears " .. count .. " times; quote more"
+    end
+    ch.consumed = ch.consumed or {}
+    ch.consumed[#ch.consumed + 1] = args.expect
+    if visible_change_text(ch) == "" then
+      ch.consumed_all = true
+      mark_read(ch)
+    end
+  else
+    ch.consumed_all = true
+    mark_read(ch)
+  end
+  local prompt = ch.prompt
   ch.prompt = nil
-  ch.consumed = true
-  mark_read(ch)
+  if S.turn then
+    close_turn() -- the satisfied previous turn gives way to this input
+  end
+  open_turn("consume", ch, prompt)
   write_changes()
   log_notification("request_consumed", { id = ch.id })
   log_event("consume", string.format("change=%d", ch.id))
-  flash_note("ask taken in")
+  flash_note("input taken in")
   write_state()
-  respond(id, { ok = true, revision = S.revision, change = ch.id })
+  respond(id, { ok = true, revision = S.revision, change = ch.id, turn = turn_obj(S.turn) })
+  return true
+end
+
+-- turn: end the step. Closes the open turn; refused while it is not
+-- satisfied, so a consumed input cannot be dropped unhandled.
+local function apply_turn(id)
+  if S.turn and not turn_fulfilled(S.turn) then
+    return nil,
+      "turn_unfulfilled",
+      "the consumed input is not handled yet: claim at least one area or send a note"
+  end
+  local closed = S.turn and S.turn.id or nil
+  close_turn()
+  write_state()
+  respond(id, { ok = true, revision = S.revision, closed = closed })
   return true
 end
 
 -- note: a comment for the human and nothing else — an answer that needs no
 -- change to the text.
 local function apply_note(id, args)
+  local turn, terr, tdetail = demand_turn()
+  if not turn then
+    return nil, terr, tdetail
+  end
   if type(args.note) ~= "string" or args.note == "" then
     return nil, "bad_arg_note", "pass the comment with --note"
   end
@@ -1849,6 +2029,8 @@ local function apply_note(id, args)
     return nil, err, detail
   end
   flash_note(args.note)
+  turn.noted = true
+  clear_turn_marks()
   write_state()
   respond(id, { ok = true, revision = S.revision })
   return true
@@ -1893,7 +2075,10 @@ local function apply_request(id, op, args)
   if op == "read" then
     return apply_read(id, args)
   end
-  return nil, "unknown_op", "ops are claim, push, release, consume, note and read"
+  if op == "turn" then
+    return apply_turn(id)
+  end
+  return nil, "unknown_op", "ops are claim, push, release, consume, note, read and turn"
 end
 
 local function process(id, req)
@@ -2053,6 +2238,11 @@ function M._poll()
   -- unwritten claims expire: a dead agent must not strand its regions
   local now = uv.now()
   local expired_any = false
+  if S.turn and now - (S.turn.opened_ms or now) > S.turn_ttl_ms then
+    log_event("turn_expired", string.format("id=%d claims=%d", S.turn.id, S.turn.claims))
+    close_turn()
+    expired_any = true
+  end
   for i = #S.regions, 1, -1 do
     local region = S.regions[i]
     if
@@ -2472,6 +2662,10 @@ local function read_config()
   if type(ttl) == "number" and ttl > 0 then
     S.claim_ttl_ms = ttl
   end
+  local turn_ttl = vim.g.agent_type_turn_ttl_ms
+  if type(turn_ttl) == "number" and turn_ttl > 0 then
+    S.turn_ttl_ms = turn_ttl
+  end
   S.poll_ms = vim.g.agent_type_poll_ms or S.poll_ms
   S.notify_debounce_ms = vim.g.agent_type_notify_debounce_ms or S.notify_debounce_ms
   S.keep_responses = vim.g.agent_type_keep_responses or S.keep_responses
@@ -2489,6 +2683,11 @@ local function define_highlights()
   api.nvim_set_hl(0, "AgentTypeSignBlock", { default = true, fg = "#7aa2f7", ctermfg = 4 })
   api.nvim_set_hl(0, "AgentTypeSignApprove", { default = true, fg = "#e0af68", ctermfg = 3 })
   api.nvim_set_hl(0, "AgentTypeSignPending", { default = true, fg = "#e0af68", ctermfg = 3 })
+  api.nvim_set_hl(
+    0,
+    "AgentTypeSignProcessing",
+    { default = true, fg = "#c0caf5", ctermfg = 12, italic = true }
+  )
 end
 
 -- The MCP wiring this session owns, persisted in the session dir so a
@@ -2801,6 +3000,8 @@ function M.start(opts)
   S.changes = {}
   S.regions = {}
   S.region_seq = 0
+  S.turn = nil
+  S.turn_seq = 0
   S.last_note = nil
   S.last_change_buf = nil
   S.change_seq = 0
@@ -3236,6 +3437,7 @@ function M.stop(reason, opts)
   end
   S.mcp = nil
   local dir = S.dir
+  close_turn()
   S.active = false
   S.interrupted = false
   S.last_note = nil
@@ -3296,13 +3498,20 @@ function M.ask(prompt, range)
   if prompt and prompt ~= "" and prompt ~= ch.prompt then
     ch.prompt = ch.prompt and (ch.prompt .. "\n" .. prompt) or prompt
   end
+  -- a directed prompt counts as consumed the moment it is sent: it opens a
+  -- turn without consuming buffer text (the prompt is metadata, not text)
+  local ask_prompt = ch.prompt
+  if ask_prompt and not S.turn then
+    ch.prompt = nil
+    open_turn("prompt", ch, ask_prompt)
+  end
   write_changes()
   log_notification("human_ask", {
     buffer = buffer_obj(buf),
     firstline = ch.first,
     lastline = ch.last,
     change = ch.id,
-    prompt = ch.prompt,
+    prompt = ask_prompt,
   })
   log_event("human_ask", string.format("buf=%d lines %d-%d: %s", buf, first, last, prompt or ""))
   notify(string.format("agent_type: sent lines %d-%d to the agent", ch.first, ch.last))

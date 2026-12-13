@@ -104,6 +104,19 @@ def handle_status(args: argparse.Namespace) -> int:
     for line in _buffer_lines(state):
         print("  " + line)
     print(f"unread changes: {state.get('changes_unread', 0)}")
+    turn = state.get("turn")
+    if turn:
+        print(
+            "turn:          #{} from {} (claims {}, note {}){}".format(
+                turn.get("id"),
+                turn.get("source"),
+                turn.get("claims", 0),
+                turn.get("noted", False),
+                "" if turn.get("fulfilled") else " UNFULFILLED",
+            )
+        )
+        if turn.get("prompt"):
+            print(f"  prompt:      {turn.get('prompt')}")
     if core.stale_heartbeat(state):
         print("heartbeat:     STALE (nvim may have crashed or be blocked)")
     print(f"session:       {d}")
@@ -196,8 +209,8 @@ def handle_release(args: argparse.Namespace) -> int:
 
 
 def handle_consume(args: argparse.Namespace) -> int:
-    """Consume an ask: delete that change without editing its text."""
-    resp = core.consume(core.find_dir(args.dir), args.id, timeout=args.timeout)
+    """Consume an input (whole or the quoted part) and open a turn."""
+    resp = core.consume(core.find_dir(args.dir), args.id, expect=args.expect, timeout=args.timeout)
     print(json.dumps(resp))
     return 0
 
@@ -241,6 +254,12 @@ def handle_uninstall_mcp(args: argparse.Namespace) -> int:
 def handle_wait(args: argparse.Namespace) -> int:
     """Block until the next human event; print it as JSON."""
     d = core.find_dir(args.dir)
+    try:
+        if core.load_state(d).get("turn"):
+            # end of step: the open turn must be satisfied before waiting again
+            core.end_turn(d)
+    except core.NoSessionError:
+        pass  # a stopped session: wait below reports it as a session_stop event
     after = args.after if args.after is not None else core.notification_count(d)
     note = core.wait(d, after, args.timeout or None)
     print(json.dumps(note))
@@ -366,9 +385,15 @@ def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None
     p.set_defaults(func=handle_release)
 
     p = sub.add_parser(
-        "consume", help="take an ask in: delete that change without editing its text"
+        "consume",
+        help="take an input in (opens the turn in which you may claim areas or send one note)",
     )
     p.add_argument("--id", type=int, required=True, help="the change id (see atm changes)")
+    p.add_argument(
+        "--expect",
+        default=None,
+        help="consume only this part of the change text (it must appear exactly once)",
+    )
     _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
     _session_dir_option(p)
     p.set_defaults(func=handle_consume)

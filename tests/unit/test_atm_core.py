@@ -344,6 +344,17 @@ class TestWrites(EnvIsolatedTestCase):
         self.assertEqual(reqs[3]["op"], "consume")
         self.assertEqual(reqs[3]["args"], {"id": 9})
 
+    def test_partial_consume_and_end_turn(self) -> None:
+        reqs = self._record(
+            lambda: [
+                core.consume(self.session_dir, 9, expect="# part"),
+                core.end_turn(self.session_dir),
+            ]
+        )
+        self.assertEqual(reqs[0]["args"], {"id": 9, "expect": "# part"})
+        self.assertEqual(reqs[1]["op"], "turn")
+        self.assertEqual(reqs[1]["args"], {})
+
     def test_note(self) -> None:
         reqs = self._record(lambda: core.note(self.session_dir, "nothing to change"))
         self.assertEqual(reqs[0]["op"], "note")
@@ -934,6 +945,10 @@ class TestMcp(unittest.TestCase):
             ["claim", "--insert-after", "--expect", "a", "--change", "7"],
         )
         self.assertEqual(mcp.build_argv("atm_consume", {"id": 4}), ["consume", "--id", "4"])
+        self.assertEqual(
+            mcp.build_argv("atm_consume", {"id": 4, "expect": "# part"}),
+            ["consume", "--id", "4", "--expect", "# part"],
+        )
         self.assertEqual(mcp.build_argv("atm_release", {"claim": 3}), ["release", "--claim", "3"])
         # dash-led values must not be read as options
         self.assertEqual(
