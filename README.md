@@ -79,8 +79,9 @@ usage: atm [-h] [-v]
 
 - `atm wait` blocks until the human does something; `atm changes` (or
   `atm cat`) shows what they wrote. Reading clears the dots.
-- Consume their input first (`atm consume --id N`, or only part of it with
-  `--expect`): that opens the turn in which you claim areas
+- Act inside a turn. `atm consume --id N` (or only part of the change
+  with `--expect`) opens one; a `:AgentType <prompt>` ask already opened
+  one, so claim directly. In the turn, claim areas
   (`atm claim --expect "..."`) or send one note (`atm note "..."`). One
   turn allows several claims.
 - Write inside a claim with `atm push --claim N --text "..."`. If the
