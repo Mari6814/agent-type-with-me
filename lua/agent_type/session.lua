@@ -2075,6 +2075,13 @@ local function apply_consume(id, args)
     return nil, "bad_arg_id", "pass the change id (see atm changes)"
   end
   if S.turn and not turn_fulfilled(S.turn) then
+    if S.turn.change == args.id then
+      return nil,
+        "turn_open",
+        "this input already opened turn #"
+          .. S.turn.id
+          .. ": claim at least one area or send a note (atm status shows it)"
+    end
     return nil,
       "turn_open",
       "the open turn is not satisfied yet: claim at least one area or send a note first"
