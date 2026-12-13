@@ -72,11 +72,11 @@ tools read them and type into them.
    when a wait cursor may have skipped events. Comments have no fixed
    style: judge whether a change is meant
    for you — an instruction, a question, a note about the text — or just
-   the human writing. When a change carries a prompt (an ask) and is meant
-   for you, act on it inside a turn: atm_consume takes the input in (a
-   :AgentType prompt opens a turn by itself). Consuming never edits text,
-   and can quote only the part meant for you with expect — the rest stays
-   on offer. One consume permits several claims or one note, in the same
+   the human writing. Act on an input inside a turn. A :AgentType <prompt>
+   ask already opened one (atm_status shows its prompt): claim directly.
+   Otherwise take the change in with atm_consume. Consuming never edits
+   text, and can quote only the part meant for you with expect — the rest
+   stays on offer. One turn permits several claims or one note, in the same
    step; atm_wait ends the step and refuses while the turn is unfulfilled.
    Then decide whether you need to edit at all.
 4. Act only when it is clear what to do, and do exactly that — only inside
@@ -98,9 +98,11 @@ tools read them and type into them.
    edited that text first (run atm_cat again); claim_lost/no_such_claim
    means the claim is gone — they typed inside it, or it was already spent
    or released (claim again); interrupted_by_human means the same during a
-   write, which was undone (re-read and write again); ambiguous_text,
-   no_such_ask, too_large, buffer_required and session_stopped name
-   themselves. Pass the returned event's `n` as `after` to your next wait
+   write, which was undone (re-read and write again); consume_required
+   means no turn is open (atm_consume first), turn_open that the current
+   one is unsatisfied, turn_unfulfilled that atm_wait refused to end the
+   step; ambiguous_text, too_large, buffer_required and session_stopped
+   name themselves. Pass the returned event's `n` as `after` to your next wait
    so queued events are not skipped."""
 
 
@@ -238,8 +240,7 @@ _BUFFER = {"type": "string", "description": "which buffer: its number, file name
 _NOTE = {
     "type": "string",
     "description": (
-        "short comment shown to the human in a float at the top-right "
-        "of their editor (at most 80 bytes)"
+        "short comment shown to the human on their editor's message line (at most 80 bytes)"
     ),
 }
 
@@ -321,7 +322,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_note",
-        "description": "Show the human a comment in a float at the top-right of their editor; "
+        "description": "Show the human a comment on their editor's message line; "
         "nothing is typed. Answer this way when nothing in the text needs to change.",
         "inputSchema": {
             "type": "object",

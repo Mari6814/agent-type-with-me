@@ -55,7 +55,10 @@ start_nvim() { # $1=container, $2=file, rest: extra nvim args
   rm -rf "$STATE"
   mkdir -p "$STATE"
   ALL_CONTAINERS+=("$name")
+  # these scenarios predate consume turns: run them relaxed; a strict test
+  # can override with --cmd 'let g:agent_type_require_turn = 1'
   ATM_CONTAINER="$name" "$REPO/sandbox/nvim-docker" nvim --headless "$file" \
+    --cmd 'let g:agent_type_require_turn = 0' \
     --listen "$SOCK" "$@" >/dev/null 2>&1 &
   NVIM_JOB=$!
   local i

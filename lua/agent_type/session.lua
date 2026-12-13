@@ -64,6 +64,7 @@ local S = {
   limits = { push_bytes = 4000, note_bytes = 80, change_bytes = 4000 },
   claim_ttl_ms = 600000, -- an unwritten claim expires after 10 minutes
   turn_ttl_ms = 600000, -- an unused consume turn expires after 10 minutes
+  require_turn = true, -- g:agent_type_require_turn=0 relaxes it (legacy scripts)
   poll_ms = 50,
   notify_debounce_ms = 400,
   notify_hard_cap_ms = 2000,
@@ -106,8 +107,17 @@ end
 local pad = { buf = nil, win = nil, ns = nil }
 
 local function pad_close()
-  if pad.win and api.nvim_win_is_valid(pad.win) then
-    pcall(api.nvim_win_close, pad.win, true)
+  -- close every split showing the pad: :split can leave more than one
+  if pad.buf and api.nvim_buf_is_valid(pad.buf) then
+    for _, win in ipairs(api.nvim_list_wins()) do
+      if
+        api.nvim_win_is_valid(win)
+        and api.nvim_win_get_buf(win) == pad.buf
+        and api.nvim_win_get_config(win).relative == ""
+      then
+        pcall(api.nvim_win_close, win, true)
+      end
+    end
   end
   pad.win = nil
 end
@@ -126,7 +136,9 @@ local function display_truncate(text, budget)
   return table.concat(out)
 end
 
-local function echo_line(msg, hl)
+local echo_pending, echo_scheduled = nil, false
+
+local function echo_now(msg, hl)
   -- leave room for the prompt marker: a message wider than the screen
   -- wraps and asks for ENTER, freezing the session until dismissed
   local budget = math.max(8, vim.o.columns - 13)
@@ -135,6 +147,25 @@ local function echo_line(msg, hl)
     text = display_truncate(text, budget - 1) .. "…"
   end
   pcall(api.nvim_echo, { { text, hl } }, false, {})
+end
+
+-- Coalesce same-tick messages: two nvim_echo calls before a redraw stack in
+-- the message area and raise Press-ENTER (the one modal prompt the plugin
+-- must never cause). Only the newest is shown; events.log keeps them all.
+local function echo_line(msg, hl)
+  echo_pending = { msg, hl }
+  if echo_scheduled then
+    return
+  end
+  echo_scheduled = true
+  vim.schedule(function()
+    echo_scheduled = false
+    local e = echo_pending
+    echo_pending = nil
+    if e then
+      echo_now(e[1], e[2])
+    end
+  end)
 end
 
 local function pad_show(msg, hl)
@@ -164,24 +195,40 @@ local function pad_show(msg, hl)
   for _, line in ipairs(lines) do
     wrapped = wrapped + math.max(1, math.ceil(vim.fn.strdisplaywidth(line) / cols))
   end
-  local height = math.max(1, math.min(wrapped, 8, vim.o.lines - 4))
-  if pad.win and api.nvim_win_is_valid(pad.win) then
-    pcall(api.nvim_win_set_buf, pad.win, pad.buf)
-    pcall(api.nvim_win_set_height, pad.win, height)
+  vim.keymap.set("n", "q", pad_close, { buffer = pad.buf, desc = "close agent messages" })
+  vim.keymap.set("n", "<Esc>", pad_close, { buffer = pad.buf, desc = "close agent messages" })
+  if vim.o.lines < 10 then
+    echo_line(msg, hl) -- a split would leave no usable editing window
     return
   end
-  local ok, win =
+  local height = math.max(1, math.min(wrapped, 8, vim.o.lines - 4))
+  -- adopt any split already showing the pad (:split duplicates it)
+  local win = nil
+  if pad.win and api.nvim_win_is_valid(pad.win) and api.nvim_win_get_buf(pad.win) == pad.buf then
+    win = pad.win
+  else
+    for _, w in ipairs(api.nvim_list_wins()) do
+      if api.nvim_win_get_buf(w) == pad.buf and api.nvim_win_get_config(w).relative == "" then
+        win = w
+        break
+      end
+    end
+    pad.win = win
+  end
+  if win then
+    pcall(api.nvim_win_set_height, win, height)
+    return
+  end
+  local ok, new_win =
     pcall(api.nvim_open_win, pad.buf, false, { split = "below", win = 0, height = height })
   if not ok then
     echo_line(msg, hl)
     return
   end
-  pad.win = win
-  pcall(api.nvim_set_option_value, "number", false, { win = win })
-  pcall(api.nvim_set_option_value, "relativenumber", false, { win = win })
-  pcall(api.nvim_set_option_value, "foldcolumn", "0", { win = win })
-  vim.keymap.set("n", "q", pad_close, { buffer = pad.buf, desc = "close agent messages" })
-  vim.keymap.set("n", "<Esc>", pad_close, { buffer = pad.buf, desc = "close agent messages" })
+  pad.win = new_win
+  pcall(api.nvim_set_option_value, "number", false, { win = new_win })
+  pcall(api.nvim_set_option_value, "relativenumber", false, { win = new_win })
+  pcall(api.nvim_set_option_value, "foldcolumn", "0", { win = new_win })
 end
 
 local function notify(msg, level)
@@ -381,10 +428,11 @@ local function clear_turn_marks()
   if not t then
     return
   end
-  local buf = t.buffer and t.buffer.nr
-  if t.marks and buf and api.nvim_buf_is_valid(buf) then
+  -- delete by buffer identity: a wiped buffer's number may be reused, and
+  -- old extmark ids could name unrelated marks in the new buffer
+  if t.marks and t.buf and api.nvim_buf_is_valid(t.buf) then
     for _, mid in ipairs(t.marks) do
-      pcall(api.nvim_buf_del_extmark, buf, S.human_ns, mid)
+      pcall(api.nvim_buf_del_extmark, t.buf, S.human_ns, mid)
     end
   end
   t.marks = {}
@@ -397,7 +445,7 @@ local function mark_turn()
   if not t or turn_fulfilled(t) then
     return
   end
-  local buf = t.buffer and t.buffer.nr
+  local buf = t.buf
   if not buf or not api.nvim_buf_is_valid(buf) then
     return
   end
@@ -422,6 +470,7 @@ local function open_turn(source, ch, prompt)
     id = S.turn_seq,
     source = source,
     change = ch and ch.id or nil,
+    buf = ch and ch.buf or api.nvim_get_current_buf(),
     buffer = ch and ch.buffer or buffer_obj(api.nvim_get_current_buf()),
     prompt = prompt,
     first = ch and ch.first or nil,
@@ -445,6 +494,10 @@ end
 -- agent was asked to act on.
 local function demand_turn()
   if not S.turn then
+    if S.require_turn == false then
+      -- relaxed mode (legacy scripts/tests): an unrecorded permit
+      return { claims = 0, noted = false, marks = {} }
+    end
     return nil,
       "consume_required",
       "consume the human's input first (atm consume --id N; "
@@ -534,6 +587,20 @@ end
 
 local upsert_change -- forward declaration (needs the anchor helpers below)
 
+-- Anchor marks for a typing burst: they follow the text through agent edits,
+-- so the change announced at flush time names the lines the human really
+-- touched (raw line numbers go stale while the agent writes).
+local function pending_marks_drop(p)
+  if p.left then
+    pcall(api.nvim_buf_del_extmark, p.buffer.nr, S.anchor_ns, p.left)
+    p.left = nil
+  end
+  if p.right then
+    pcall(api.nvim_buf_del_extmark, p.buffer.nr, S.anchor_ns, p.right)
+    p.right = nil
+  end
+end
+
 -- One notification per typing burst, after the quiet window, per buffer:
 -- a burst in one buffer never swallows a concurrent burst in another.
 -- The burst also becomes (or merges into) a change the agent has not read.
@@ -568,7 +635,19 @@ local function flush_notify(buf)
   if not api.nvim_buf_is_valid(buf) or not api.nvim_buf_is_loaded(buf) then
     return -- burst belonged to a buffer that is gone/unloaded: no change to announce
   end
-  local ok, ch = pcall(upsert_change, p.buffer.nr, p.firstline, p.lastline)
+  -- the burst's lines may have moved under agent writes since the last
+  -- keystroke: the anchored range is the truth, the raw numbers a fallback
+  local firstline, lastline = p.firstline, p.lastline
+  if p.left and p.right then
+    local lok, lp = pcall(api.nvim_buf_get_extmark_by_id, buf, S.anchor_ns, p.left, {})
+    local rok, rp = pcall(api.nvim_buf_get_extmark_by_id, buf, S.anchor_ns, p.right, {})
+    if lok and rok and type(lp) == "table" and type(rp) == "table" and lp[1] and rp[1] then
+      firstline = lp[1] + 1
+      lastline = rp[1] + 1
+    end
+  end
+  pending_marks_drop(p)
+  local ok, ch = pcall(upsert_change, p.buffer.nr, firstline, lastline)
   if not ok then
     -- never modal-block the human over bookkeeping: log and move on
     log_event("flush_error", tostring(ch))
@@ -576,8 +655,8 @@ local function flush_notify(buf)
   end
   log_notification("human_edit", {
     buffer = p.buffer,
-    firstline = p.firstline,
-    lastline = p.lastline,
+    firstline = firstline,
+    lastline = lastline,
     change = ch and ch.id or nil,
   })
 end
@@ -602,6 +681,7 @@ local function drop_pending(buf)
     p.timer:close()
     p.timer = nil
   end
+  pending_marks_drop(p)
 end
 
 -- Typing bursts are announced once, after a short quiet window.
@@ -618,6 +698,30 @@ local function schedule_notify(buf, firstline, lastline)
       deadline = uv.now() + S.notify_hard_cap_ms,
     }
     S.pending[buf] = p
+  end
+  -- re-anchor on every update: the merge above used current coordinates
+  pending_marks_drop(p)
+  do
+    local endline = api.nvim_buf_get_lines(buf, p.lastline - 1, p.lastline, false)[1] or ""
+    local lok, left = pcall(
+      api.nvim_buf_set_extmark,
+      buf,
+      S.anchor_ns,
+      p.firstline - 1,
+      0,
+      { right_gravity = false }
+    )
+    local rok, right = pcall(
+      api.nvim_buf_set_extmark,
+      buf,
+      S.anchor_ns,
+      p.lastline - 1,
+      #endline,
+      { right_gravity = false }
+    )
+    if lok and rok then
+      p.left, p.right = left, right
+    end
   end
   if uv.now() >= p.deadline - S.notify_debounce_ms then
     flush_notify(buf)
@@ -1478,7 +1582,18 @@ local function remove_old_step(d)
   end
   local lines = lines_of(d.buf)
   local start_off = ops.pos_to_offset(lines, lp[1], lp[2])
-  local cut = d.old_remaining:find("\n", 1, true) or #d.old_remaining
+  -- several lines per step when the cap demands it, one normally
+  local want = math.max(1, d.remove_per_step or 1)
+  local seen, from = 0, 1
+  while seen < want do
+    local nl = d.old_remaining:find("\n", from, true)
+    if not nl then
+      break
+    end
+    seen = seen + 1
+    from = nl + 1
+  end
+  local cut = seen > 0 and (from - 1) or #d.old_remaining
   local chunk = d.old_remaining:sub(1, cut)
   local ep = ops.offset_to_pos(lines, start_off + #chunk)
   if d.fresh then
@@ -1577,11 +1692,23 @@ local function start_write(d)
     finish_write(d)
     return
   end
-  local duration = math.min(#d.chars * S.typing_ms, S.typing_cap_ms)
+  -- the cap covers the WHOLE write: typing the new text AND removing the old
+  -- one, or a large replacement could outlive the client's timeout
+  local old_lines = 0
+  if d.old_remaining ~= "" then
+    old_lines = 1
+    for _ in d.old_remaining:gmatch("\n") do
+      old_lines = old_lines + 1
+    end
+  end
+  local total = #d.chars + old_lines
+  local duration = math.min(total * S.typing_ms, S.typing_cap_ms)
   local steps =
-    math.max(1, math.min(math.max(1, #d.chars), math.max(1, math.floor(duration / S.typing_ms))))
+    math.max(1, math.min(math.max(1, total), math.max(1, math.floor(duration / S.typing_ms))))
   d.chunk = math.max(1, math.ceil(#d.chars / steps))
-  d.interval = #d.chars > 0 and duration / steps or S.typing_ms
+  d.interval = duration / steps
+  -- old lines removed per tick so removal also fits inside the cap
+  d.remove_per_step = math.max(1, math.ceil(old_lines / steps))
   d.timer = uv.new_timer()
   S.drip = d
   write_state() -- writing = true: reads wait until this write is done
@@ -1639,7 +1766,7 @@ local function begin_push(id, args)
   if api.nvim_get_option_value("readonly", { buf = buf }) then
     return nil, "buffer_readonly", "buffer is readonly"
   end
-  if args.expect == nil then
+  if args.expect == nil or args.expect == vim.NIL then
     -- no re-quoting: the claim already recorded what it covers
     args.expect = region.claimed_text or ""
   end
@@ -1723,7 +1850,6 @@ local function begin_push(id, args)
     right = right,
     old_left = left,
     old_remaining = region.kind == "insert" and "" or args.expect,
-    phase = "typing",
     region = region,
     region_prefix = prefix,
     region_suffix = suffix,
@@ -2025,6 +2151,9 @@ local function apply_note(id, args)
   if not turn then
     return nil, terr, tdetail
   end
+  if turn.noted then
+    return nil, "turn_note_sent", "one note per turn: end the step with atm wait"
+  end
   if type(args.note) ~= "string" or args.note == "" then
     return nil, "bad_arg_note", "pass the comment with --note"
   end
@@ -2325,7 +2454,10 @@ local function decide_stop(d)
   -- killing a write whose text is exactly as expected (the drip timer was
   -- stopped (and nilled) at freeze time: recreate it before starting)
   if d.region then
-    local expected_typed = (d.region_prefix or "") .. d.typed .. (d.region_suffix or "")
+    local expected_typed = (d.region_prefix or "")
+      .. (d.old_remaining or "")
+      .. d.typed
+      .. (d.region_suffix or "")
     if region_text(d.region) == expected_typed then
       d.stopping = false
       d.stop_first = nil
@@ -2602,6 +2734,9 @@ unshare_buffer = function(buf, notify_regions, publish)
   S.buffers[buf] = nil
   S.ticks[buf] = nil
   drop_pending(buf)
+  if S.turn and S.turn.buf == buf then
+    close_turn() -- the turn's area is gone with its buffer
+  end
   -- a closed buffer cannot be read any more: its changes count as read,
   -- and unread ones are reported dropped instead of vanishing silently
   local closed = false
@@ -2669,6 +2804,9 @@ local function read_config()
   local turn_ttl = vim.g.agent_type_turn_ttl_ms
   if type(turn_ttl) == "number" and turn_ttl > 0 then
     S.turn_ttl_ms = turn_ttl
+  end
+  if vim.g.agent_type_require_turn ~= nil then
+    S.require_turn = vim.g.agent_type_require_turn ~= 0 and vim.g.agent_type_require_turn ~= false
   end
   S.poll_ms = vim.g.agent_type_poll_ms or S.poll_ms
   S.notify_debounce_ms = vim.g.agent_type_notify_debounce_ms or S.notify_debounce_ms
@@ -3505,7 +3643,7 @@ function M.ask(prompt, range)
   -- a directed prompt counts as consumed the moment it is sent: it opens a
   -- turn without consuming buffer text (the prompt is metadata, not text)
   local ask_prompt = ch.prompt
-  if ask_prompt and not S.turn then
+  if ask_prompt and not S.turn and S.require_turn ~= false then
     ch.prompt = nil
     open_turn("prompt", ch, ask_prompt)
   end
@@ -3634,10 +3772,11 @@ end
 -- `id` is for programmatic callers/tests only: the user commands are
 -- strictly cursor-scoped (`wanted` filters which statuses qualify).
 local function pick_region(id, wanted)
-  if id then
-    return find_region(id)
+  local region = id and find_region(id) or region_at_cursor(api.nvim_get_current_buf(), wanted)
+  if region and wanted and not wanted[region.status] then
+    return nil -- an explicit id must still match the command's states
   end
-  return region_at_cursor(api.nvim_get_current_buf(), wanted)
+  return region
 end
 
 -- Settle one pending region as approved (the text stays, the mark goes).

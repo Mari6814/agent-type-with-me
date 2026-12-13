@@ -61,9 +61,10 @@ skip the question.
   approval. Red `A`: you interrupted it.
 - **`•`**: your change, not read by the agent yet.
 - Messages show on the bottom line; a long one opens a scratchpad at the
-  bottom (close it with `q`).
+  bottom (close it with `q` in the pad).
 - In approve mode a hint sits under the pending area:
-  `@pending: :AgentTypeApprove / :AgentTypeUndo`.
+  `@pending: :AgentTypeApprove / :AgentTypeUndo` (it shortens in narrow
+  windows).
 
 ## For agents and scripts
 

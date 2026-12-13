@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -71,13 +72,29 @@ def _buffer_arg(args: argparse.Namespace) -> int | None:
     return core.resolve_buffer(core.load_state(core.find_dir(args.dir)), args.buffer)
 
 
+def _pid_alive(pid: Any) -> bool:
+    """Best-effort liveness of a session pid (EPERM means someone has it)."""
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, TypeError):
+        return pid is not None
+    return True
+
+
 def handle_status(args: argparse.Namespace) -> int:
     """Print the live session state."""
     d = core.find_dir(args.dir)
     state = core.load_state(d)
+    # a killed nvim keeps its last state until the heartbeat ages out (30s):
+    # report it stale at once when its pid is already gone
+    stale = core.stale_heartbeat(state) or (
+        bool(state.get("active")) and state.get("pid") is not None and not _pid_alive(state.get("pid"))
+    )
     if args.json:
         out = dict(state)
-        out["stale_heartbeat"] = core.stale_heartbeat(state)
+        out["stale_heartbeat"] = stale
         print(json.dumps(out, indent=2))
         return 0
     print(f"mode:          {state.get('mode', 'auto')}")
@@ -117,7 +134,7 @@ def handle_status(args: argparse.Namespace) -> int:
         )
         if turn.get("prompt"):
             print(f"  prompt:      {turn.get('prompt')}")
-    if core.stale_heartbeat(state):
+    if stale:
         print("heartbeat:     STALE (nvim may have crashed or be blocked)")
     print(f"session:       {d}")
     return 0
@@ -172,7 +189,8 @@ def handle_push(args: argparse.Namespace) -> int:
         extra["note"] = args.note
     resp = core.push(
         core.find_dir(args.dir),
-        _value(args.expect, args.expect_file),
+        # None (not "") when omitted: the plugin then uses the claimed text
+        _value(args.expect, args.expect_file, None),
         _value(args.text, args.text_file),
         extra=extra,
         timeout=args.timeout,

@@ -406,7 +406,11 @@ def push(
         )
     opts["claim"] = int(claim)
     _check_note_text(opts.get("note"))
-    args = {"expect": expect, "text": text, **opts}
+    # omit expect when not given: the plugin then uses the claimed text
+    # (a JSON null would arrive as vim.NIL, not nil, and be rejected)
+    args = {"text": text, **opts}
+    if expect is not None:
+        args["expect"] = expect
     return raise_on_reject(submit(d, "push", args, timeout=timeout))
 
 

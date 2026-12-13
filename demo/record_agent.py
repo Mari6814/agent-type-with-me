@@ -87,7 +87,11 @@ def scenario_comment(
 def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path) -> dict[str, Any]:
     """Rewrite the marked paragraph; the human types into the text being written."""
     ch = wait_change(d, prompt=True)
-    core.consume(d, ch["id"], timeout=30)
+    try:
+        core.consume(d, ch["id"], timeout=30)
+    except core.AtmError as exc:
+        if "turn_open" not in str(exc):  # the ask already opened the turn
+            raise
     claim_id = core.claim(d, ch["text"], timeout=30)["claim_id"]
     started.touch()
     try:
