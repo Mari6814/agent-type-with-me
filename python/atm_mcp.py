@@ -83,9 +83,9 @@ tools read them and type into them.
    a region you claimed: atm_claim quotes current text (exactly once;
    insert_after claims the point right after it — include a leading newline
    to answer below the line) and gives you the claim id; atm_push with that
-   claim replaces quoted text inside the claim (it must appear exactly once
-   there; the old text goes at once and the new text is typed live; the
-   claim is spent by a successful push). To keep writing, claim the new
+   claim writes inside it (the new text is typed live after the old text,
+   which is then removed; the claim is spent by a successful push). To keep
+   writing, claim the new
    tail again; release claims you will not use. Keep each write
    paragraph-sized. Answer the way that fits: in the text, with a short
    note (at most 80 bytes) saying what you did — or, when nothing in the
@@ -331,10 +331,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "atm_push",
-        "description": "Write inside a claimed region (`claim` from atm_claim). `expect` "
-        "must appear exactly once inside the claim; it is removed at once and "
-        '`text` is typed live. For an insertion claim pass expect "" and text '
-        "is typed at the claim point. Answers in the text go the same way.",
+        "description": "Write inside a claimed region (`claim` from atm_claim). "
+        "`text` is typed live after the old text, which is then removed. "
+        "`expect` defaults to the text you claimed; pass it only to correct a "
+        "stale quote. For an insertion claim text is typed at the claim point. "
+        "Answers in the text go the same way.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -346,7 +347,7 @@ TOOLS: list[dict[str, Any]] = [
                 "timeout": {"type": "number"},
                 "dir": _DIR,
             },
-            "required": ["claim", "expect", "text"],
+            "required": ["claim", "text"],
         },
     },
     {
@@ -395,7 +396,7 @@ TOOL_COMMANDS = {
 }
 
 _REQUIRED = {
-    "atm_push": ("claim", "expect", "text"),
+    "atm_push": ("claim", "text"),
     "atm_claim": ("expect",),
     "atm_consume": ("id",),
     "atm_release": ("claim",),

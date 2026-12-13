@@ -1639,6 +1639,10 @@ local function begin_push(id, args)
   if api.nvim_get_option_value("readonly", { buf = buf }) then
     return nil, "buffer_readonly", "buffer is readonly"
   end
+  if args.expect == nil then
+    -- no re-quoting: the claim already recorded what it covers
+    args.expect = region.claimed_text or ""
+  end
   if type(args.expect) ~= "string" then
     return nil,
       "bad_arg_expect",

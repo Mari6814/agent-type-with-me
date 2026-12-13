@@ -601,8 +601,9 @@ class TestCli(EnvIsolatedTestCase):
         )
         self.assertEqual((args.expect, args.text, args.claim), ("a", "b", 2))
         parser = atm_cli.build_parser()
-        with self.assertRaises(SystemExit):
-            parser.parse_args(["push", "--claim", "2", "--text", "b"])
+        # --expect is optional: push defaults to the text the claim covers
+        args = parser.parse_args(["push", "--claim", "2", "--text", "b"])
+        self.assertIsNone(args.expect)
         with self.assertRaises(SystemExit):
             parser.parse_args(["push", "--expect", "a", "--text", "b"])
         with self.assertRaises(SystemExit):

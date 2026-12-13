@@ -306,7 +306,9 @@ def _expect_options(p: argparse.ArgumentParser, *, required: bool = True) -> Non
     """Add --expect/--expect-file to a subcommand."""
     expect = p.add_mutually_exclusive_group(required=required)
     expect.add_argument(
-        "--expect", default=None, help="the text to quote, exactly as in the buffer"
+        "--expect",
+        default=None,
+        help="the text to quote, exactly as in the buffer (push: defaults to the claimed text)",
     )
     expect.add_argument(
         "--expect-file", type=Path, default=None, help="file holding the text to quote"
@@ -368,7 +370,7 @@ def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None
     p.set_defaults(func=handle_claim)
 
     p = sub.add_parser("push", help="write inside a claimed region (--claim from `atm claim`)")
-    _text_options(p, expect_required=True, text_required=True)
+    _text_options(p, expect_required=False, text_required=True)
     p.add_argument(
         "--claim", type=int, required=True, help="the claimed region id (from `atm claim`)"
     )
