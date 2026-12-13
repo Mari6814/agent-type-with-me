@@ -72,7 +72,10 @@ capture() { # $1 = label
 capture "collaboration enabled, buffer untouched"
 
 echo ""
-echo "== agent: claim the last line, replace it with 'Watch me type live.' =="
+echo "== agent: consume the human's input, then claim the last line =="
+CHID="$(bin/atm changes --all | tail -1 \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
+bin/atm consume --id "$CHID" >/dev/null || exit 1
 CID="$(bin/atm claim --expect "Hello from the human." \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["claim_id"])')"
 bin/atm push --claim "$CID" --expect "Hello from the human." --text "Watch me type live." \
@@ -103,7 +106,7 @@ fi
 
 echo ""
 echo "== final screen =="
-capture "sentence complete; the written region keeps its sticky A gutter"
+capture "sentence complete; the text is ordinary buffer text now"
 
 echo ""
 echo "== proof the FILE on disk is untouched (agent edits live in the buffer) =="

@@ -61,8 +61,9 @@ def scenario_comment(
     d: Path, transcript: list[dict[str, Any]], started: Path | None
 ) -> dict[str, Any]:
     """Answer a typed comment with an edit, and a typed question with only a note."""
-    wait_change(d, COMMENT)
+    ch = wait_change(d, COMMENT)
     time.sleep(0.8)  # a real agent reads before it writes
+    core.consume(d, ch["id"], timeout=30)  # the input opens the turn to act in
     claim_id = core.claim(d, COMMENT + "\n" + INTRO, timeout=60)["claim_id"]
     if started is not None:
         started.touch()
@@ -75,8 +76,9 @@ def scenario_comment(
     )
     transcript.append({"comment": COMMENT, "revision": resp["revision"]})
 
-    wait_change(d, QUESTION)
+    q = wait_change(d, QUESTION)
     time.sleep(1.2)
+    core.consume(d, q["id"], timeout=30)  # one turn per input
     core.note(d, ANSWER_NOTE)
     transcript.append({"question": QUESTION, "answer": ANSWER_NOTE})
     return {"ok": True, "comments": 2, "interrupted": 0}
