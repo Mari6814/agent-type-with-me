@@ -96,115 +96,91 @@ end
 
 -- ------------------------------------------------------------ agent notes
 
--- A short comment from the agent: what it is doing, or its whole answer.
--- Shown in a top-right float for a few seconds; the full text lives in
--- the session's events.log (and the latest note in state.json).
--- Plugin messages never go through vim.notify/nvim_echo: any cmdline
--- message can raise a Press-ENTER prompt (stacked/wrapped echoes exceed
--- cmdheight) that freezes polling/timers mid-write and eats keystrokes.
--- Instead they render in one reusable floating window (non-modal, visible
--- in insert mode too, auto-closes after 3s) and are journalled to
--- events.log so the full text survives.
-local notify_win, notify_buf, notify_timer, notify_ns = nil, nil, nil, nil
+-- Plugin messages never go through vim.notify: a short one is echoed on
+-- the command line as a single non-wrapping line (a wrapped echo raises a
+-- Press-ENTER prompt, which is modal and freezes polling mid-write), and a
+-- long one opens a reusable scratchpad split at the bottom of the screen
+-- without stealing focus. The full text is always journalled to events.log,
+-- so truncation never loses it.
+local pad = { buf = nil, win = nil, ns = nil }
 
-local function notify_float(msg, hl)
-  -- internal messages can be multi-line (tracebacks) and agent notes are
-  -- user input: flatten control chars so one message is always one line
-  -- per float row — a newline reaching nvim_buf_set_lines raises, and in
-  -- start_write that throw would strand a write mid-flight
-  msg = tostring(msg):gsub("[%z\1-\31\127]", " ")
-  log_event("message", msg)
-  local width = math.max(20, math.min(60, vim.o.columns - 4))
-  local lines, cur, curw = {}, "", 0
-  for _, ch in ipairs(util.utf8_chars(msg)) do
+local function pad_close()
+  if pad.win and api.nvim_win_is_valid(pad.win) then
+    pcall(api.nvim_win_close, pad.win, true)
+  end
+  pad.win = nil
+end
+
+-- Longest prefix of `text` that fits in `budget` display cells.
+local function display_truncate(text, budget)
+  local out, used = {}, 0
+  for _, ch in ipairs(util.utf8_chars(text)) do
     local w = vim.fn.strwidth(ch)
-    if curw + w > width - 2 and cur ~= "" then
-      lines[#lines + 1] = cur
-      cur, curw = ch, w
-    else
-      cur, curw = cur .. ch, curw + w
+    if used + w > budget then
+      break
     end
+    out[#out + 1] = ch
+    used = used + w
   end
-  lines[#lines + 1] = cur
-  if #lines > 4 then
-    lines = { lines[1], lines[2], lines[3], "…" }
+  return table.concat(out)
+end
+
+local function echo_line(msg, hl)
+  -- leave room for the prompt marker: a message wider than the screen
+  -- wraps and asks for ENTER, freezing the session until dismissed
+  local budget = math.max(8, vim.o.columns - 13)
+  local text = msg:gsub("[%z\1-\31\127]", " ")
+  if vim.fn.strdisplaywidth(text) > budget then
+    text = display_truncate(text, budget - 1) .. "…"
   end
-  if not notify_buf or not api.nvim_buf_is_valid(notify_buf) then
-    notify_buf = api.nvim_create_buf(false, true)
-    pcall(api.nvim_buf_set_name, notify_buf, "agent_type://notify")
+  pcall(api.nvim_echo, { { text, hl } }, false, {})
+end
+
+local function pad_show(msg, hl)
+  -- keep newlines (one line per row) but flatten every other control char
+  msg = msg:gsub("[%z\1-\9\11-\31\127]", " ")
+  local lines = vim.split(msg, "\n", { plain = true })
+  if not pad.buf or not api.nvim_buf_is_valid(pad.buf) then
+    pad.buf = api.nvim_create_buf(false, true)
+    pcall(api.nvim_buf_set_name, pad.buf, "agent_type://messages")
   end
-  pcall(api.nvim_set_option_value, "modifiable", true, { buf = notify_buf })
-  -- never raise out of a notify: callers include the middle of a write
-  pcall(api.nvim_buf_set_lines, notify_buf, 0, -1, false, lines)
-  notify_ns = notify_ns or api.nvim_create_namespace("agent_type_notify")
-  pcall(api.nvim_buf_clear_namespace, notify_buf, notify_ns, 0, -1)
-  for row = 1, #lines do
-    pcall(api.nvim_buf_set_extmark, notify_buf, notify_ns, row - 1, 0, {
-      end_row = row - 1,
-      end_col = #lines[row],
+  pad.ns = pad.ns or api.nvim_create_namespace("agent_type_messages")
+  pcall(api.nvim_set_option_value, "modifiable", true, { buf = pad.buf })
+  pcall(api.nvim_buf_set_lines, pad.buf, 0, -1, false, lines)
+  pcall(api.nvim_buf_clear_namespace, pad.buf, pad.ns, 0, -1)
+  for row = 0, #lines - 1 do
+    pcall(api.nvim_buf_set_extmark, pad.buf, pad.ns, row, 0, {
+      end_row = row,
+      end_col = #lines[row + 1],
       hl_group = hl,
       priority = 300,
     })
   end
-  pcall(api.nvim_set_option_value, "modifiable", false, { buf = notify_buf })
-  -- NB: `enter` is nvim_open_win's second argument (already false below),
-  -- not a config key in 0.12 — an unknown key fails the whole call.
-  local cfg = {
-    relative = "editor",
-    row = 1,
-    col = math.max(0, vim.o.columns - width - 1),
-    width = width,
-    height = #lines,
-    border = "rounded",
-    focusable = false,
-    style = "minimal",
-    zindex = 60,
-  }
-  local shown = false
-  if notify_win and api.nvim_win_is_valid(notify_win) then
-    shown = pcall(api.nvim_win_set_config, notify_win, cfg)
-    if shown then
-      shown = pcall(api.nvim_win_set_buf, notify_win, notify_buf)
-    end
+  pcall(api.nvim_set_option_value, "modifiable", false, { buf = pad.buf })
+  -- height in SCREEN rows: a long logical line wraps over several
+  local cols = math.max(1, vim.o.columns - 1)
+  local wrapped = 0
+  for _, line in ipairs(lines) do
+    wrapped = wrapped + math.max(1, math.ceil(vim.fn.strdisplaywidth(line) / cols))
   end
-  if not shown then
-    local ok, win = pcall(api.nvim_open_win, notify_buf, false, cfg)
-    notify_win = ok and win or nil
-    shown = ok and win ~= nil
-  end
-  if not shown then
-    -- last resort: a short echo (float creation failed for another reason)
-    pcall(api.nvim_echo, { { util.truncate_bytes(msg, 32), hl } }, true, {})
+  local height = math.max(1, math.min(wrapped, 8, vim.o.lines - 4))
+  if pad.win and api.nvim_win_is_valid(pad.win) then
+    pcall(api.nvim_win_set_buf, pad.win, pad.buf)
+    pcall(api.nvim_win_set_height, pad.win, height)
     return
   end
-  if notify_timer then
-    notify_timer:stop()
-  else
-    notify_timer = uv.new_timer()
-  end
-  local shown_win = notify_win
-  notify_timer:start(
-    3000,
-    0,
-    vim.schedule_wrap(function()
-      -- close only the window this timer was armed for: a renotify may
-      -- already have reused/replaced it (captured id, not the global)
-      if shown_win and api.nvim_win_is_valid(shown_win) then
-        pcall(api.nvim_win_close, shown_win, true)
-        if notify_win == shown_win then
-          notify_win = nil
-        end
-      end
-    end)
-  )
-end
-
-local function flash_note(text)
-  if not text or text == "" then
+  local ok, win =
+    pcall(api.nvim_open_win, pad.buf, false, { split = "below", win = 0, height = height })
+  if not ok then
+    echo_line(msg, hl)
     return
   end
-  S.last_note = { text = text, at = util.now() }
-  notify_float("agent: " .. text, "Comment")
+  pad.win = win
+  pcall(api.nvim_set_option_value, "number", false, { win = win })
+  pcall(api.nvim_set_option_value, "relativenumber", false, { win = win })
+  pcall(api.nvim_set_option_value, "foldcolumn", "0", { win = win })
+  vim.keymap.set("n", "q", pad_close, { buffer = pad.buf, desc = "close agent messages" })
+  vim.keymap.set("n", "<Esc>", pad_close, { buffer = pad.buf, desc = "close agent messages" })
 end
 
 local function notify(msg, level)
@@ -214,7 +190,21 @@ local function notify(msg, level)
   elseif level == vim.log.levels.ERROR then
     hl = "ErrorMsg"
   end
-  notify_float(msg, hl)
+  msg = tostring(msg)
+  log_event("message", msg)
+  if vim.fn.strdisplaywidth((msg:gsub("[\n\r]", " "))) < 80 then
+    echo_line(msg, hl)
+  else
+    pad_show(msg, hl)
+  end
+end
+
+local function flash_note(text)
+  if not text or text == "" then
+    return
+  end
+  S.last_note = { text = text, at = util.now() }
+  notify("agent: " .. text, vim.log.levels.INFO)
 end
 
 local function respond(id, obj)
@@ -837,7 +827,9 @@ local REGION_STYLE = {
   claimed = { sign = "AgentTypeSignAgent" },
   editing = { sign = "AgentTypeSignBlock", line = "AgentTypeRegion" },
   pending = { sign = "AgentTypeSignApprove", line = "AgentTypeRegionApprove" },
-  sticky = { sign = "AgentTypeSignAgent" },
+  -- settled text is ordinary buffer text: no gutter mark (the region stays
+  -- tracked invisibly so :AgentTypeUndo can still reach it by cursor)
+  sticky = {},
   interrupted = { sign = "AgentTypeSignInterrupted", line = "AgentTypeInterruptedRegion" },
 }
 
@@ -855,14 +847,19 @@ local function mark_region(region)
   -- priority 90 sits below the unread dot (100) so unseen edits win the
   -- sign slot; an interrupted or awaiting-approval region outranks it
   local priority = (region.status == "interrupted" or region.status == "pending") and 110 or 90
+  if not style.sign and not style.line then
+    return -- nothing to draw (settled text)
+  end
   for row = first - 1, last - 1 do
     local opts = {
       end_row = row,
       end_col = 0,
-      sign_text = "A",
-      sign_hl_group = style.sign,
       priority = priority,
     }
+    if style.sign then
+      opts.sign_text = "A"
+      opts.sign_hl_group = style.sign
+    end
     if style.line then
       opts.line_hl_group = style.line
     end
@@ -946,36 +943,39 @@ local function undo_region_edit(region)
   return true
 end
 
--- The pending/sticky region under the human cursor in `buf`, if any.
--- Pending wins over sticky when both span the cursor (a sticky insert
--- region can cover the same line as a newer pending edit). A zero-width
--- region (a deletion) counts the whole line as its territory.
-local function region_at_cursor(buf)
+-- The region under the human cursor in `buf`, restricted to `wanted`
+-- statuses: the SMALLEST one that contains the cursor wins (an insert
+-- region can cover the same line as a pending edit), so the command and
+-- the hint always agree on which area "the cursor is inside right now".
+-- A zero-width region (a deletion) counts the whole line as its territory.
+local function region_at_cursor(buf, wanted)
   if api.nvim_get_current_buf() ~= buf then
     return nil
   end
   local cur = api.nvim_win_get_cursor(0)
   local row, col = cur[1] - 1, cur[2]
-  for _, want in ipairs({ "pending", "sticky" }) do
-    for _, region in ipairs(S.regions) do
-      if region.buf == buf and region.status == want then
-        local lp, rp = mark_pos(buf, region.left), mark_pos(buf, region.right)
-        if lp and rp then
-          local inside
-          if lp[1] == rp[1] and lp[2] == rp[2] then
-            inside = row == lp[1]
-          else
-            inside = (row > lp[1] or (row == lp[1] and col >= lp[2]))
-              and (row < rp[1] or (row == rp[1] and col <= rp[2]))
-          end
-          if inside then
-            return region
+  local best, best_span
+  for _, region in ipairs(S.regions) do
+    if region.buf == buf and (not wanted or wanted[region.status]) then
+      local lp, rp = mark_pos(buf, region.left), mark_pos(buf, region.right)
+      if lp and rp then
+        local inside
+        if lp[1] == rp[1] and lp[2] == rp[2] then
+          inside = row == lp[1]
+        else
+          inside = (row > lp[1] or (row == lp[1] and col >= lp[2]))
+            and (row < rp[1] or (row == rp[1] and col <= rp[2]))
+        end
+        if inside then
+          local span = (rp[1] - lp[1]) * 1000000 + (rp[2] - lp[2])
+          if not best or span < best_span then
+            best, best_span = region, span
           end
         end
       end
     end
   end
-  return nil
+  return best
 end
 
 -- While the cursor sits in a pending (approve-mode) region, say so in place.
@@ -988,8 +988,8 @@ local function update_hint()
     return
   end
   pcall(api.nvim_buf_clear_namespace, buf, S.ns, 0, -1)
-  local region = region_at_cursor(buf)
-  if region and region.status == "pending" then
+  local region = region_at_cursor(buf, { pending = true })
+  if region then
     local lp = mark_pos(buf, region.left)
     local rp = mark_pos(buf, region.right)
     if lp and rp then
@@ -1001,7 +1001,7 @@ local function update_hint()
       -- text being approved).
       local width = api.nvim_win_get_width(0)
       local first_line = api.nvim_buf_get_lines(buf, lp[1], lp[1] + 1, false)[1] or ""
-      local full_text = " agent edit pending: :AgentTypeApprove / :AgentTypeUndoEdit "
+      local full_text = " agent edit pending: :AgentTypeApprove / :AgentTypeUndo "
       local full = vim.fn.strdisplaywidth(first_line) + vim.fn.strdisplaywidth(full_text) + 6
         <= width
       if full then
@@ -1015,7 +1015,7 @@ local function update_hint()
         -- at narrow widths drop the UndoEdit half so the primary command
         -- stays whole instead of truncating mid-word
         local row = rp[2] == 0 and rp[1] > lp[1] and (rp[1] - 1) or rp[1]
-        local short_text = width >= 52 and " @pending: :AgentTypeApprove / :AgentTypeUndoEdit"
+        local short_text = width >= 52 and " @pending: :AgentTypeApprove / :AgentTypeUndo"
           or " @pending: :AgentTypeApprove"
         pcall(api.nvim_buf_set_extmark, buf, S.ns, row, 0, {
           -- virt_lines is a list of LINES, each a list of {text, hl} chunks
@@ -3000,12 +3000,6 @@ function M.start(opts)
   api.nvim_create_autocmd({ "WinEnter", "VimResized" }, {
     group = S.augroup,
     callback = function()
-      -- a resized editor can strand the notify float off-screen (its col
-      -- was computed for the old width); close it — the text is journalled
-      if notify_win and api.nvim_win_is_valid(notify_win) then
-        pcall(api.nvim_win_close, notify_win, true)
-        notify_win = nil
-      end
       pcall(update_hint)
     end,
   })
@@ -3282,11 +3276,9 @@ end
 -- The prompt-free message path (see notify above), for plugin commands.
 M.notify = notify
 
--- :AgentTypeApprove — settle the pending agent edit under the cursor
--- (approve mode). It becomes a sticky `A` region like any auto-mode write:
--- the gutter clears on save or when the human edits the region.
--- "(N pending in other.txt — :AgentTypeApprove <id>)" when pending edits
--- live in buffers other than the current one, else "".
+-- :AgentTypeApprove settles the pending region under the cursor; approved
+-- text is ordinary buffer text (no mark). "(N pending in other.txt:
+-- :AgentTypeApprove all)" when pending edits live in other buffers, else "".
 local function pending_elsewhere_text()
   local cur = api.nvim_get_current_buf()
   local n, first = 0, nil
@@ -3300,11 +3292,9 @@ local function pending_elsewhere_text()
     return ""
   end
   return string.format(
-    " (%d pending (#%d %s): :AgentTypeApprove %d)",
+    " (%d pending in %s: :AgentTypeApprove all)",
     n,
-    first.id,
-    first.buffer.bufname ~= "" and first.buffer.bufname or "?",
-    first.id
+    first.buffer.bufname ~= "" and first.buffer.bufname or "?"
   )
 end
 
@@ -3357,37 +3347,45 @@ decide_pending = function(region)
   return "pending"
 end
 
-local function pick_region(id)
+-- `id` is for programmatic callers/tests only: the user commands are
+-- strictly cursor-scoped (`wanted` filters which statuses qualify).
+local function pick_region(id, wanted)
   if id then
     return find_region(id)
   end
-  return region_at_cursor(api.nvim_get_current_buf())
+  return region_at_cursor(api.nvim_get_current_buf(), wanted)
 end
+
+-- Settle one pending region as approved (the text stays, the mark goes).
+-- Returns true, or false plus the reason it could not.
+local function approve_region(region)
+  -- settle a deferred undo/takeover verdict first, synchronously: never
+  -- approve an edit that native undo already took back or the human
+  -- has since taken over
+  local verdict = decide_pending(region)
+  if verdict ~= "pending" then
+    return false, verdict
+  end
+  region.status = "sticky"
+  mark_region(region)
+  log_notification("edit_approved", { region = region.id, buffer = region.buffer })
+  log_event("edit_approved", string.format("region=%d", region.id))
+  write_state()
+  return true
+end
+
+local APPROVE_REFUSALS = {
+  undone = "that edit was already undone",
+  takeover = "that edit was taken over — nothing to approve",
+  dropped = "that edit was dropped (buffer changed underneath)",
+}
 
 function M.approve_edit(id)
   if not S.active then
     return false
   end
-  local region = pick_region(id)
-  if region and region.status == "pending" then
-    -- settle a deferred undo/takeover verdict first, synchronously: never
-    -- approve an edit that native undo already took back or the human
-    -- has since taken over
-    local verdict = decide_pending(region)
-    if verdict == "undone" then
-      notify("agent_type: that edit was already undone", vim.log.levels.WARN)
-      return false
-    end
-    if verdict == "takeover" then
-      notify("agent_type: that edit was taken over — nothing to approve", vim.log.levels.WARN)
-      return false
-    end
-    if verdict == "dropped" then
-      notify("agent_type: that edit was dropped (buffer changed underneath)", vim.log.levels.WARN)
-      return false
-    end
-  end
-  if not region or region.status ~= "pending" then
+  local region = pick_region(id, { pending = true })
+  if not region then
     local hint = pending_elsewhere_text()
     if hint == "" and S.last_undone_at and uv.now() - S.last_undone_at < 10000 then
       hint = " (the pending edit was just undone)"
@@ -3395,49 +3393,107 @@ function M.approve_edit(id)
     notify("agent_type: no pending agent edit there" .. hint, vim.log.levels.WARN)
     return false
   end
-  region.status = "sticky"
-  mark_region(region)
-  log_notification("edit_approved", { region = region.id, buffer = region.buffer })
-  log_event("edit_approved", string.format("region=%d", region.id))
-  write_state()
+  local ok, why = approve_region(region)
   update_hint()
+  if not ok then
+    notify(
+      "agent_type: " .. (APPROVE_REFUSALS[why] or "could not approve that edit"),
+      vim.log.levels.WARN
+    )
+    return false
+  end
   notify("agent_type: agent edit approved")
   return true
 end
 
--- :AgentTypeUndoEdit — take back the agent edit under the cursor (pending
--- in approve mode, or a sticky one in any mode), keeping the human's own
--- insertions inside it.
-function M.undo_edit(id)
+-- :AgentTypeApprove all — every pending region, in every shared buffer.
+function M.approve_all()
   if not S.active then
     return false
   end
-  local region = pick_region(id)
-  if region and region.status == "pending" then
+  local n = 0
+  for _, region in ipairs(vim.list_extend({}, S.regions)) do
+    if region.status == "pending" and find_region(region.id) == region then
+      if approve_region(region) then
+        n = n + 1
+      end
+    end
+  end
+  update_hint()
+  if n == 0 then
+    notify("agent_type: no pending edits to approve", vim.log.levels.WARN)
+    return false
+  end
+  notify(string.format("agent_type: approved %d edit(s)", n))
+  return true
+end
+
+-- Undo one region. Returns "undone" (text put back), "settled" (a deferred
+-- verdict already settled it: nothing left to do) or "failed".
+local function undo_one(region)
+  if region.status == "pending" then
     -- a deferred verdict may already have settled it (undo/takeover):
     -- undone/dropped need no action; takeover made it sticky, which undo handles
     local verdict = decide_pending(region)
     if verdict == "undone" or verdict == "dropped" then
-      return false
+      return "settled"
     end
   end
-  if not region or (region.status ~= "pending" and region.status ~= "sticky") then
-    notify("agent_type: no agent edit there" .. pending_elsewhere_text(), vim.log.levels.WARN)
-    return false
-  end
-  local rid, buf = region.id, region.buf
   if not undo_region_edit(region) then
-    notify("agent_type: could not undo that edit", vim.log.levels.ERROR)
-    return false
+    return "failed"
   end
   remove_region(region)
   S.revision = S.revision + 1
-  log_notification("edit_undone", { region = rid, buffer = region.buffer })
-  log_event("edit_undone", string.format("region=%d buf=%d", rid, buf))
-  write_snapshot(buf)
+  log_notification("edit_undone", { region = region.id, buffer = region.buffer })
+  log_event("edit_undone", string.format("region=%d buf=%d", region.id, region.buf))
+  write_snapshot(region.buf)
   write_state()
+  return "undone"
+end
+
+-- :AgentTypeUndo — take back the agent edit under the cursor (pending in
+-- approve mode, or a settled one), keeping the human's own insertions.
+function M.undo_edit(id)
+  if not S.active then
+    return false
+  end
+  local region = pick_region(id, { pending = true, sticky = true })
+  if not region then
+    notify("agent_type: no agent edit there" .. pending_elsewhere_text(), vim.log.levels.WARN)
+    return false
+  end
+  local result = undo_one(region)
   redraw()
+  if result == "failed" then
+    notify("agent_type: could not undo that edit", vim.log.levels.ERROR)
+    return false
+  end
+  if result == "settled" then
+    return false -- decide_pending already explained what happened
+  end
   notify("agent_type: agent edit undone")
+  return true
+end
+
+-- :AgentTypeUndo all — every pending region, in every shared buffer.
+function M.undo_all()
+  if not S.active then
+    return false
+  end
+  local n = 0
+  for _, region in ipairs(vim.list_extend({}, S.regions)) do
+    if region.status == "pending" and find_region(region.id) == region then
+      if undo_one(region) == "undone" then
+        n = n + 1
+      end
+    end
+  end
+  redraw()
+  if n == 0 then
+    notify("agent_type: no pending edits to undo", vim.log.levels.WARN)
+    return false
+  end
+  notify(string.format("agent_type: undid %d edit(s)", n))
   return true
 end
 

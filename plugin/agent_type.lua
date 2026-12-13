@@ -35,9 +35,9 @@ end, {
   desc = "Stop the session; undoes the write in progress (! keeps it)",
 })
 
-local function complete_mode(arg_lead)
+local function complete_approve(arg_lead)
   local matches = {}
-  for _, m in ipairs({ "auto", "approve" }) do
+  for _, m in ipairs({ "all", "auto", "approve" }) do
     if vim.startswith(m, arg_lead) then
       table.insert(matches, m)
     end
@@ -45,31 +45,43 @@ local function complete_mode(arg_lead)
   return matches
 end
 
--- auto: writes apply directly. approve: writes land as pending regions
--- settled afterwards with the cursor in the region (see below). The mode
--- can also be preset with g:agent_type_mode.
-vim.api.nvim_create_user_command("AgentTypeMode", function(opts)
-  local m = vim.trim(opts.args or ""):lower()
-  if m == "" then
-    require("agent_type").notify("agent_type: mode = " .. require("agent_type").mode())
-    return
-  end
-  if not require("agent_type").set_mode(m) then
-    require("agent_type").notify(
-      "agent_type: mode must be 'auto' or 'approve'",
-      vim.log.levels.ERROR
-    )
+-- :AgentTypeApprove [all|auto|approve] — approve the pending edit under the
+-- cursor, every pending edit with `all`, or set the writing mode (auto:
+-- writes apply directly; approve: writes land pending for you to settle).
+vim.api.nvim_create_user_command("AgentTypeApprove", function(opts)
+  local at = require("agent_type")
+  local arg = vim.trim(opts.args or ""):lower()
+  if arg == "" then
+    at.approve_edit()
+  elseif arg == "all" then
+    at.approve_all()
+  elseif arg == "auto" or arg == "approve" then
+    at.set_mode(arg)
+  else
+    at.notify("agent_type: expected all, auto or approve (or no argument)", vim.log.levels.ERROR)
   end
 end, {
   nargs = "?",
-  complete = complete_mode,
-  desc = "Show or set the agent-type mode (auto|approve)",
+  complete = complete_approve,
+  desc = "Approve the edit under the cursor (all: every pending; auto|approve: set the mode)",
 })
 
-vim.api.nvim_create_user_command("AgentTypeApprove", function(opts)
-  require("agent_type").approve_edit(tonumber(opts.args))
-end, { nargs = "?", desc = "Approve the pending agent edit under the cursor (or by region id)" })
-
-vim.api.nvim_create_user_command("AgentTypeUndoEdit", function(opts)
-  require("agent_type").undo_edit(tonumber(opts.args))
-end, { nargs = "?", desc = "Undo the agent edit under the cursor (or by region id)" })
+-- :AgentTypeUndo [all] — take back the agent edit under the cursor, or
+-- every pending edit with `all`.
+vim.api.nvim_create_user_command("AgentTypeUndo", function(opts)
+  local at = require("agent_type")
+  local arg = vim.trim(opts.args or ""):lower()
+  if arg == "" then
+    at.undo_edit()
+  elseif arg == "all" then
+    at.undo_all()
+  else
+    at.notify("agent_type: expected all (or no argument)", vim.log.levels.ERROR)
+  end
+end, {
+  nargs = "?",
+  complete = function(arg_lead)
+    return vim.startswith("all", arg_lead) and { "all" } or {}
+  end,
+  desc = "Undo the agent edit under the cursor (all: every pending edit)",
+})

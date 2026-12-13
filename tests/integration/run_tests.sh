@@ -525,7 +525,7 @@ t_stop() {
   stop_nvim atm-t13c
 
   # stopping with an unsettled approve-mode edit puts it back
-  start_nvim atm-t13d demo/README.md -c 'AgentType' -c 'AgentTypeMode approve' || return 1
+  start_nvim atm-t13d demo/README.md -c 'AgentType' -c 'AgentTypeApprove approve' || return 1
   cid="$(claim_id "Hello from the human.")"
   atm push --claim "$cid" --expect "Hello from the human." --text "never settled" >/dev/null 2>&1
   assert_eq "pending edit landed" "1" "$(atm status --json | jget edits_pending)"
@@ -886,7 +886,7 @@ EOF2
 
 # ------------------------------------------------- approve mode (post-edit settle)
 t_approve() {
-  start_nvim atm-t22 demo/README.md -c 'AgentType' -c 'AgentTypeMode approve' || return 1
+  start_nvim atm-t22 demo/README.md -c 'AgentType' -c 'AgentTypeApprove approve' || return 1
   assert_eq "approve mode is opt-in" "approve" "$(atm status --json | jget mode)"
   local cid
   cid="$(claim_id "Hello from the human.")"
@@ -910,7 +910,7 @@ t_approve() {
   else
     fail_test "approve hint missing (got [$hints])"
   fi
-  remote atm-t22 ':AgentTypeUndoEdit<CR>'
+  remote atm-t22 ':AgentTypeUndo<CR>'
   sleep 0.5
   assert_contains "undo restored the original text" "Hello from the human." "$(line 13)"
   assert_eq "no pending edits after undo" "0" "$(atm status --json | jget edits_pending)"
@@ -931,7 +931,7 @@ t_approve() {
   assert_contains "edit_approved is in the feed" '"kind": "edit_approved"' "$(atm notifications)"
 
   # in auto mode a human edit inside a sticky region clears its gutter too
-  remote atm-t22 ':AgentTypeMode auto<CR>'
+  remote atm-t22 ':AgentTypeApprove auto<CR>'
   cid="$(claim_id "Hello from the agent.")"
   atm push --claim "$cid" --expect "Hello from the agent." --text "Hello again." >/dev/null 2>&1
   assert_eq "auto write is sticky" "sticky" "$(region_status "$cid")"
@@ -945,7 +945,7 @@ t_approve() {
   # saving settles a pending edit onto disk (pending -> sticky); a second
   # save then clears the sticky gutter. Saved via :saveas into /state so
   # the mounted repo file stays untouched.
-  remote atm-t22 ':AgentTypeMode approve<CR>'
+  remote atm-t22 ':AgentTypeApprove approve<CR>'
   cid="$(claim_id "Hello again.!")"
   atm push --claim "$cid" --expect "Hello again.!" --text "Hello saved." >/dev/null 2>&1
   assert_eq "edit pending before save" "pending" "$(region_status "$cid")"

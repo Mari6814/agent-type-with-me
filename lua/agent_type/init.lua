@@ -33,8 +33,16 @@ function M.approve_edit(id)
   return session.approve_edit(id)
 end
 
+function M.approve_all()
+  return session.approve_all()
+end
+
 function M.undo_edit(id)
   return session.undo_edit(id)
+end
+
+function M.undo_all()
+  return session.undo_all()
 end
 
 function M.set_mode(mode)
