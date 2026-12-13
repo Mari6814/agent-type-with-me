@@ -32,4 +32,4 @@ vim.opt.number = true
 -- MCP into it with container paths (tests opt in per case)
 vim.g.agent_type_mcp = false
 
-vim.api.nvim_set_hl(0, "AgentTypeCaret", { default = true, reverse = true })
+vim.api.nvim_set_hl(0, "AgentTypeRegionApprove", { default = true, bg = "#4a3b26" })

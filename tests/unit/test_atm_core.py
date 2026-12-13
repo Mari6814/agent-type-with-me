@@ -52,6 +52,7 @@ class FakePlugin:
         self.d = d
         self.reject_next = reject_next
         self.reqs: list[dict[str, Any]] = []
+        self.claim_seq = 0
         self.ready = threading.Event()
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -76,6 +77,10 @@ class FakePlugin:
                 else:
                     revision += 1
                     resp = {"ok": True, "revision": revision}
+                    if req.get("op") == "claim":
+                        self.claim_seq += 1
+                        resp["claim_id"] = self.claim_seq
+                        resp["region"] = {"id": self.claim_seq, "status": "claimed"}
                 write_json(self.d / f"resp-{rid}.json", resp)
             time.sleep(0.01)
 
@@ -257,7 +262,7 @@ class TestSubmit(EnvIsolatedTestCase):
         plugin = FakePlugin(self.session_dir, reject_next="stale_text")
         try:
             with self.assertRaisesRegex(core.AtmError, "stale_text"):
-                core.type_text(self.session_dir, "x ")
+                core.push(self.session_dir, "x", "y", extra={"claim": 1})
         finally:
             plugin.close()
 
@@ -294,23 +299,50 @@ class TestWrites(EnvIsolatedTestCase):
         return plugin.reqs
 
     def test_push(self) -> None:
-        reqs = self._record(lambda: core.push(self.session_dir, "old", "new", extra={"buf": 3}))
+        reqs = self._record(
+            lambda: core.push(self.session_dir, "old", "new", extra={"claim": 2, "buf": 3})
+        )
         self.assertEqual(reqs[0]["op"], "push")
-        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
+        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "claim": 2, "buf": 3})
 
     def test_push_with_note(self) -> None:
         reqs = self._record(
-            lambda: core.push(self.session_dir, "old", "new", extra={"note": "tightening"})
+            lambda: core.push(
+                self.session_dir,
+                "old",
+                "new",
+                extra={"claim": 1, "note": "tightening"},
+            )
         )
-        self.assertEqual(reqs[0]["args"], {"expect": "old", "text": "new", "note": "tightening"})
+        self.assertEqual(
+            reqs[0]["args"],
+            {"expect": "old", "text": "new", "claim": 1, "note": "tightening"},
+        )
 
-    def test_push_without_expect_is_refused_client_side(self) -> None:
-        with self.assertRaisesRegex(core.AtmError, "bad_arg_expect"):
-            core.push(self.session_dir, "", "new")
+    def test_push_without_claim_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_claim"):
+            core.push(self.session_dir, "old", "new")
 
-    def test_type_with_note(self) -> None:
-        reqs = self._record(lambda: core.type_text(self.session_dir, "more ", note="continuing"))
-        self.assertEqual(reqs[0]["args"], {"text": "more ", "note": "continuing"})
+    def test_push_insertion_claim_allows_empty_expect(self) -> None:
+        reqs = self._record(lambda: core.push(self.session_dir, "", "answer", extra={"claim": 4}))
+        self.assertEqual(reqs[0]["args"], {"expect": "", "text": "answer", "claim": 4})
+
+    def test_claim_release_consume(self) -> None:
+        reqs = self._record(
+            lambda: [
+                core.claim(self.session_dir, "old", extra={"change": 7}),
+                core.claim(self.session_dir, "tail", extra={"buf": 3, "insert_after": True}),
+                core.release(self.session_dir, 3),
+                core.consume(self.session_dir, 9),
+            ]
+        )
+        self.assertEqual(reqs[0]["op"], "claim")
+        self.assertEqual(reqs[0]["args"], {"expect": "old", "change": 7})
+        self.assertEqual(reqs[1]["args"], {"expect": "tail", "buf": 3, "insert_after": True})
+        self.assertEqual(reqs[2]["op"], "release")
+        self.assertEqual(reqs[2]["args"], {"claim": 3})
+        self.assertEqual(reqs[3]["op"], "consume")
+        self.assertEqual(reqs[3]["args"], {"id": 9})
 
     def test_note(self) -> None:
         reqs = self._record(lambda: core.note(self.session_dir, "nothing to change"))
@@ -320,6 +352,17 @@ class TestWrites(EnvIsolatedTestCase):
     def test_empty_note_is_refused_client_side(self) -> None:
         with self.assertRaisesRegex(core.AtmError, "bad_arg_note"):
             core.note(self.session_dir, "")
+
+    def test_multiline_note_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_note"):
+            core.note(self.session_dir, "line1\nline2")
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_note"):
+            core.push(
+                self.session_dir,
+                "old",
+                "new",
+                extra={"claim": 1, "note": "a\nb"},
+            )
 
     def test_mark_read_sends_the_unread_versions(self) -> None:
         found = [
@@ -333,9 +376,9 @@ class TestWrites(EnvIsolatedTestCase):
     def test_mark_read_of_nothing_sends_nothing(self) -> None:
         self.assertEqual(self._record(lambda: core.mark_read(self.session_dir, [])), [])
 
-    def test_empty_type_is_refused_client_side(self) -> None:
-        with self.assertRaisesRegex(core.AtmError, "bad_arg_text"):
-            core.type_text(self.session_dir, "")
+    def test_empty_claim_is_refused_client_side(self) -> None:
+        with self.assertRaisesRegex(core.AtmError, "bad_arg_expect"):
+            core.claim(self.session_dir, "")
 
 
 class TestChanges(EnvIsolatedTestCase):
@@ -351,9 +394,10 @@ class TestChanges(EnvIsolatedTestCase):
         self.assertEqual(len(core.changes(self.session_dir, include_read=True)), 2)
         self.assertEqual(core.changes(self.root), [])
 
-    def test_changes_tolerates_an_empty_object_file(self) -> None:
+    def test_changes_rejects_an_empty_object_file_as_corrupt(self) -> None:
         (self.session_dir / "changes.json").write_text("{}", encoding="utf-8")
-        self.assertEqual(core.changes(self.session_dir), [])
+        with self.assertRaisesRegex(core.AtmError, "corrupt changes file"):
+            core.changes(self.session_dir)
 
     def test_changes_without_file(self) -> None:
         self.assertEqual(core.changes(self.session_dir), [])
@@ -541,13 +585,21 @@ class TestCli(EnvIsolatedTestCase):
         return code, out.getvalue()
 
     def test_parser(self) -> None:
-        args = atm_cli.build_parser().parse_args(["push", "--expect", "a", "--text", "b"])
-        self.assertEqual((args.expect, args.text), ("a", "b"))
+        args = atm_cli.build_parser().parse_args(
+            ["push", "--claim", "2", "--expect", "a", "--text", "b"]
+        )
+        self.assertEqual((args.expect, args.text, args.claim), ("a", "b", 2))
         parser = atm_cli.build_parser()
         with self.assertRaises(SystemExit):
-            parser.parse_args(["push", "--text", "b"])
+            parser.parse_args(["push", "--claim", "2", "--text", "b"])
         with self.assertRaises(SystemExit):
-            parser.parse_args(["push", "--expect", "a", "--expect-file", "f"])
+            parser.parse_args(["push", "--expect", "a", "--text", "b"])
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["push", "--claim", "1", "--expect", "a", "--expect-file", "f"])
+        claim = parser.parse_args(["claim", "--expect", "a", "--insert-after"])
+        self.assertTrue(claim.insert_after)
+        self.assertEqual(parser.parse_args(["consume", "--id", "4"]).id, 4)
+        self.assertEqual(parser.parse_args(["release", "--claim", "3"]).claim, 3)
 
     def test_status_and_buffers(self) -> None:
         os.chdir(self.project)
@@ -556,7 +608,7 @@ class TestCli(EnvIsolatedTestCase):
         self.assertEqual(json.loads(out)["buffers"][0]["nr"], 3)
         code, out = self._run(["status"])
         self.assertIn("[3] /p/README.md", out)
-        self.assertIn("(nothing typed yet)", out)
+        self.assertIn("(nothing claimed yet)", out)
         code, out = self._run(["buffers"])
         self.assertEqual(out.splitlines(), ["[3] /p/README.md"])
 
@@ -608,6 +660,34 @@ class TestCli(EnvIsolatedTestCase):
         self.assertEqual(plugin.reqs[0]["op"], "note")
         self.assertEqual(plugin.reqs[0]["args"], {"note": "no, nothing else uses it"})
 
+    def test_claim_and_consume_cli(self) -> None:
+        plugin = FakePlugin(self.session_dir)
+        try:
+            code, out = self._run(
+                [
+                    "claim",
+                    "--expect",
+                    "hello",
+                    "--change",
+                    "7",
+                    "--dir",
+                    str(self.session_dir),
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(out)["ok"])
+            self.assertEqual(plugin.reqs[0]["op"], "claim")
+            self.assertEqual(plugin.reqs[0]["args"], {"expect": "hello", "change": 7})
+            code, out = self._run(["consume", "--id", "7", "--dir", str(self.session_dir)])
+            self.assertEqual(code, 0)
+            self.assertEqual(plugin.reqs[1]["op"], "consume")
+            self.assertEqual(plugin.reqs[1]["args"], {"id": 7})
+            code, out = self._run(["release", "--claim", "1", "--dir", str(self.session_dir)])
+            self.assertEqual(code, 0)
+            self.assertEqual(plugin.reqs[2]["op"], "release")
+        finally:
+            plugin.close()
+
     def test_install_mcp_cli(self) -> None:
         root = self.root / "wirerepo"
         root.mkdir()
@@ -657,6 +737,8 @@ class TestCli(EnvIsolatedTestCase):
             code, out = self._run(
                 [
                     "push",
+                    "--claim",
+                    "1",
                     "--expect-file",
                     str(expect_file),
                     "--text-file",
@@ -671,13 +753,25 @@ class TestCli(EnvIsolatedTestCase):
             plugin.close()
         self.assertEqual(code, 0)
         self.assertTrue(json.loads(out)["ok"])
-        self.assertEqual(plugin.reqs[0]["args"], {"expect": "old", "text": "new", "buf": 3})
+        self.assertEqual(
+            plugin.reqs[0]["args"], {"expect": "old", "text": "new", "claim": 1, "buf": 3}
+        )
 
     def test_push_rejection_exit_code(self) -> None:
         plugin = FakePlugin(self.session_dir, reject_next="ambiguous_text")
         try:
             code, out = self._run(
-                ["push", "--expect", "a", "--text", "b", "--dir", str(self.session_dir)]
+                [
+                    "push",
+                    "--claim",
+                    "1",
+                    "--expect",
+                    "a",
+                    "--text",
+                    "b",
+                    "--dir",
+                    str(self.session_dir),
+                ]
             )
         finally:
             plugin.close()
@@ -763,12 +857,16 @@ class TestMcp(unittest.TestCase):
         # ...and that the access is for waiting on edits meant for it
         self.assertIn("wait for\n   edits in the buffer that are meant for you", instructions)
         self.assertIn("atm_push", instructions)
+        self.assertIn("atm_claim", instructions)
+        self.assertIn("atm_consume", instructions)
         tools = by_id[2]["result"]["tools"]
         self.assertEqual(set(mcp.TOOL_COMMANDS), {t["name"] for t in tools})
         self.assertIn("atm_changes", {t["name"] for t in tools})
         self.assertIn("atm_note", {t["name"] for t in tools})
         self.assertNotIn("atm_handled", {t["name"] for t in tools})
         self.assertNotIn("atm_requests", {t["name"] for t in tools})
+        self.assertNotIn("atm_type", {t["name"] for t in tools})
+        self.assertIn("atm_notifications", {t["name"] for t in tools})
         # nothing an agent sees points into this repository or a placeholder
         self.assertNotIn("{atm}", json.dumps(tools))
         self.assertNotIn("atm_scratch", {t["name"] for t in tools})
@@ -779,17 +877,34 @@ class TestMcp(unittest.TestCase):
         status = mcp.next_step("atm_status", 0, "{}", "/x/atm")
         self.assertIn("/x/atm wait", status or "")
         self.assertIn("do not ask first", status or "")
-        self.assertIsNone(mcp.next_step("atm_status", 3, "no session"))
-        edit = mcp.next_step("atm_wait", 0, json.dumps({"kind": "human_edit"}))
+        no_session = mcp.next_step("atm_status", 3, "no session")
+        self.assertIn(":AgentType", no_session or "")
+        edit = mcp.next_step("atm_wait", 0, json.dumps({"kind": "human_edit", "n": 7}))
         self.assertIn("background wait", edit or "")
+        self.assertIn("after=7", edit or "")
         stop = mcp.next_step("atm_wait", 0, json.dumps({"kind": "session_stop"}))
-        self.assertIn("stop waiting", stop or "")
+        self.assertIn("re-check atm_status", stop or "")
+        changed = mcp.next_step(
+            "atm_wait", 0, json.dumps({"kind": "session_stop", "reason": "session_changed"})
+        )
+        self.assertIn("session changed", changed or "")
+        outcome = mcp.next_step("atm_wait", 0, json.dumps({"kind": "edit_approved", "n": 9}))
+        self.assertIn("after=9", outcome or "")
+        self.assertNotIn("atm_changes", outcome or "")
         self.assertIsNone(mcp.next_step("atm_push", 0, "{}"))
+        pending = mcp.next_step(
+            "atm_push",
+            0,
+            json.dumps({"ok": True, "pending_approval": True, "notifications_after": 4}),
+        )
+        self.assertIn("after=4", pending or "")
+        ask = mcp.next_step("atm_changes", 0, json.dumps({"id": 1, "prompt": "tighten"}))
+        self.assertIn("atm_consume", ask or "")
 
     def test_build_argv_mirrors_the_cli(self) -> None:
         argv = mcp.build_argv(
             "atm_push",
-            {"expect": "a", "text": "b", "buffer": "3", "note": "why", "timeout": 4},
+            {"claim": 2, "expect": "a", "text": "b", "buffer": "3", "note": "why", "timeout": 4},
         )
         self.assertEqual(
             argv,
@@ -803,6 +918,8 @@ class TestMcp(unittest.TestCase):
                 "b",
                 "--note",
                 "why",
+                "--claim",
+                "2",
                 "--timeout",
                 "4",
             ],
@@ -813,13 +930,15 @@ class TestMcp(unittest.TestCase):
         self.assertEqual(mcp.build_argv("atm_changes", {}), ["changes"])
         self.assertEqual(mcp.build_argv("atm_note", {"note": "seen"}), ["note", "seen"])
         self.assertEqual(
-            mcp.build_argv("atm_type", {"text": "more ", "note": "why"}),
-            ["type", "more ", "--note", "why"],
+            mcp.build_argv("atm_claim", {"expect": "a", "change": 7, "insert_after": True}),
+            ["claim", "--insert-after", "--expect", "a", "--change", "7"],
         )
+        self.assertEqual(mcp.build_argv("atm_consume", {"id": 4}), ["consume", "--id", "4"])
+        self.assertEqual(mcp.build_argv("atm_release", {"claim": 3}), ["release", "--claim", "3"])
         # dash-led values must not be read as options
         self.assertEqual(
-            mcp.build_argv("atm_type", {"text": "-h", "note": "-n"}),
-            ["type", "--note=-n", "--", "-h"],
+            mcp.build_argv("atm_note", {"note": "-h"}),
+            ["note", "--", "-h"],
         )
         with self.assertRaises(KeyError):
             mcp.build_argv("atm_nope", {})
@@ -846,10 +965,13 @@ class TestMcp(unittest.TestCase):
                 out = self._serve(
                     [
                         self._call(1, "atm_status", {}),
-                        self._call(2, "atm_push", {"expect": "hello", "text": "goodbye"}),
-                        self._call(3, "atm_changes", {}),
-                        self._call(4, "atm_note", {"note": "done"}),
-                        self._call(5, "atm_cat", {"buffer": "3"}),
+                        self._call(2, "atm_claim", {"expect": "hello"}),
+                        self._call(
+                            3, "atm_push", {"claim": 1, "expect": "hello", "text": "goodbye"}
+                        ),
+                        self._call(4, "atm_changes", {}),
+                        self._call(5, "atm_note", {"note": "done"}),
+                        self._call(6, "atm_cat", {"buffer": "3"}),
                     ],
                     env_dir=d,
                 )
@@ -858,21 +980,67 @@ class TestMcp(unittest.TestCase):
         replies = {json.loads(line)["id"]: json.loads(line) for line in out.splitlines()}
         self.assertTrue(json.loads(replies[1]["result"]["content"][0]["text"])["active"])
         self.assertNotIn("isError", replies[2]["result"])
-        self.assertEqual(plugin.reqs[0]["args"], {"expect": "hello", "text": "goodbye"})
-        self.assertIn("tighten this", replies[3]["result"]["content"][0]["text"])
-        self.assertEqual(plugin.reqs[1]["op"], "read")
-        self.assertEqual(plugin.reqs[2]["op"], "note")
-        self.assertEqual(plugin.reqs[2]["args"], {"note": "done"})
-        self.assertIn("hello live buffer", replies[5]["result"]["content"][0]["text"])
+        self.assertEqual(json.loads(replies[2]["result"]["content"][0]["text"])["claim_id"], 1)
+        self.assertNotIn("isError", replies[3]["result"])
+        self.assertEqual(plugin.reqs[1]["args"], {"expect": "hello", "text": "goodbye", "claim": 1})
+        self.assertIn("tighten this", replies[4]["result"]["content"][0]["text"])
+        self.assertEqual(plugin.reqs[2]["op"], "read")
+        self.assertEqual(plugin.reqs[3]["op"], "note")
+        self.assertEqual(plugin.reqs[3]["args"], {"note": "done"})
+        self.assertIn("hello live buffer", replies[6]["result"]["content"][0]["text"])
 
     def test_failed_write_is_a_tool_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:
             d = Path(tmp)
             write_json(d / "state.json", {"active": False, "reason": "user_stop"})
-            out = self._serve([self._call(1, "atm_push", {"expect": "a", "text": "b"})], env_dir=d)
+            out = self._serve(
+                [self._call(1, "atm_push", {"claim": 1, "expect": "a", "text": "b"})], env_dir=d
+            )
         reply = json.loads(out.splitlines()[0])
         self.assertTrue(reply["result"]["isError"])
         self.assertIn("not active", reply["result"]["content"][0]["text"])
+
+    def test_missing_required_field_is_a_tool_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:
+            d = Path(tmp)
+            write_json(
+                d / "state.json",
+                {
+                    "active": True,
+                    "revision": 0,
+                    "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
+                },
+            )
+            out = self._serve([self._call(1, "atm_push", {"claim": 1, "expect": "a"})], env_dir=d)
+        reply = json.loads(out.splitlines()[0])
+        self.assertTrue(reply["result"]["isError"])
+        self.assertIn("missing required argument: text", reply["result"]["content"][0]["text"])
+
+    def test_wait_does_not_starve_other_tools(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="atm-mcp.") as tmp:
+            d = Path(tmp)
+            write_json(
+                d / "state.json",
+                {
+                    "active": True,
+                    "revision": 0,
+                    "buffers": [{"nr": 3, "name": "/p/README.md", "bufname": "README.md"}],
+                },
+            )
+            out = self._serve(
+                [
+                    self._call(1, "atm_wait", {"timeout": 1}),
+                    self._call(2, "atm_status", {}),
+                ],
+                env_dir=d,
+            )
+        lines = [json.loads(line) for line in out.splitlines() if line.strip()]
+        by_id = {r["id"]: r for r in lines}
+        self.assertIn(1, by_id)
+        self.assertIn(2, by_id)
+        # the status answer overtakes the still-open wait
+        self.assertEqual(lines[0]["id"], 2)
+        self.assertTrue(by_id[1]["result"]["isError"])  # the wait itself timed out
 
     def test_unknown_tool_is_a_tool_error(self) -> None:
         out = self._serve([self._call(1, "atm_nope", {})], env_dir=Path("/nonexistent"))

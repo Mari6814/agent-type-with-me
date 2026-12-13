@@ -37,6 +37,26 @@ rexpr() { # $1=container, $2=vimscript expression evaluated in the human's nvim
 dots() { # $1=container: lines of the current buffer marked "not read yet"
   rexpr "$1" 'luaeval("#vim.tbl_filter(function(m) return (m[4].sign_text or \"\"):find(\"•\") end, vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, {details = true}))")'
 }
+a_marks() { # $1=container: lines of the current buffer carrying the agent's A gutter
+  rexpr "$1" 'luaeval("#vim.tbl_filter(function(m) return m[4].sign_text == \"A\" end, vim.api.nvim_buf_get_extmarks(0, -1, 0, -1, {details = true}))")'
+}
+claim_id() { # claim_id <expect> [extra claim args...] -> prints the new claim id
+  local expect="$1"
+  shift
+  atm claim --expect "$expect" "$@" | jf claim_id
+}
+region_status() { # region_status <id> -> a region's status in state.json (or None)
+  atm status --json | python3 -c '
+import json, sys
+want = int(sys.argv[1])
+for r in json.load(sys.stdin).get("regions") or []:
+    if r.get("id") == want:
+        print(r.get("status"))
+        break
+else:
+    print("None")
+' "$1"
+}
 unread() { atm status --json | jget changes_unread; }
 in_changes() { grep -qF -- "$1" "$STATE/changes.json"; } # without reading them
 # mid-write probe: nvim's live snapshot (atm cat would wait for the write to end)
@@ -85,6 +105,7 @@ print(core.session_key(pathlib.Path("/workspace")))
 # ------------------------------------------------------------------- session
 t_start() {
   start_nvim atm-t2 demo/README.md -c 'AgentType' || return 1
+  assert_eq "protocol version is 3" "3" "$(atm status --json | jget protocol)"
   assert_eq "revision starts at 0" "0" "$(atm status --json | jget revision)"
   assert_eq "the open buffer is shared" "[1] /workspace/demo/README.md" "$(atm buffers)"
   if [ "$(buffer)" = "$(cat demo/README.md)" ]; then
@@ -99,47 +120,76 @@ t_start() {
   stop_nvim atm-t2
 }
 
-# ------------------------------------------------------------- text-anchored
+# ------------------------------------------------- claim, then text-anchored writes
 t_push() {
   start_nvim atm-t3 demo/README.md -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t3a.json" 2>&1
-  assert_eq "push replaced the quoted text" "0" "$?"
-  assert_eq "revision bumped once" "1" "$(atm status --json | jget revision)"
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  assert_eq "claim returns an id" "1" "$cid"
+  assert_eq "claimed region is open" "claimed" "$(region_status "$cid")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >"$ART/t3a.json" 2>&1
+  assert_eq "push inside the claim replaced the quoted text" "0" "$?"
+  assert_eq "revision bumped once (claiming alone does not bump)" "1" \
+    "$(atm status --json | jget revision)"
   assert_contains "new text in the buffer" "Hello from the agent." "$(buffer)"
   assert_not_contains "old text gone" "Hello from the human." "$(buffer)"
   assert_eq "response names the buffer" "README.md" "$(jf buffer.bufname <"$ART/t3a.json")"
-  assert_eq "agent caret sits behind the typed text" "1,21" \
-    "$(atm status --json | python3 -c 'import json,sys; c=json.load(sys.stdin)["caret"]; print(c["buf"], c["col"], sep=",")')"
+  assert_eq "written region is sticky in auto mode" "sticky" "$(region_status "$cid")"
 
-  atm type " More words." >"$ART/t3b.json" 2>&1
-  assert_eq "type continues where the push ended" "0" "$?"
-  assert_contains "typed words follow the pushed text" "Hello from the agent. More words." "$(buffer)"
+  # keep writing where the last push ended: claim the tail, insert after it
+  cid="$(claim_id "Hello from the agent." --insert-after)"
+  atm push --claim "$cid" --expect "" --text " More words." >"$ART/t3b.json" 2>&1
+  assert_eq "insertion push at the claim point" "0" "$?"
+  assert_contains "inserted words follow the pushed text" "Hello from the agent. More words." "$(buffer)"
 
-  # a push with empty text removes text (an answered agent: line)
-  atm push --expect $'- The agent types word by word, or submits small diffs.\n' --text "" \
-    >"$ART/t3c.json" 2>&1
+  # a push with empty text removes the claimed text
+  local line=$'- The agent types word by word, or submits small diffs.\n'
+  cid="$(claim_id "$line")"
+  atm push --claim "$cid" --expect "$line" --text "" >"$ART/t3c.json" 2>&1
   assert_eq "empty text deletes the quoted text" "0" "$?"
   assert_not_contains "deleted line is gone" "submits small diffs" "$(buffer)"
   assert_eq "three writes, three revisions" "3" "$(atm status --json | jget revision)"
+  assert_contains "audit log lists the claims" $'\tclaim\t' "$(cat "$STATE/events.log")"
   assert_contains "audit log lists the writes" $'\tpush\t' "$(cat "$STATE/events.log")"
-  assert_contains "audit log lists the typing" $'\ttype\t' "$(cat "$STATE/events.log")"
+  local marks
+  marks="$(a_marks atm-t3)"
+  if [ "$marks" -ge 1 ] 2>/dev/null; then
+    pass "A gutter marks exist for the written regions ($marks)"
+  else
+    fail_test "A gutter marks missing (got [$marks])"
+  fi
   stop_nvim atm-t3
 }
 
 t_stale() {
   start_nvim atm-t4 demo/README.md -c 'AgentType' || return 1
-  atm push --expect "Hello from the world." --text "x" >"$ART/t4a.out" 2>&1
-  assert_eq "text that is not in the buffer is refused" "1" "$?"
+  atm claim --expect "Hello from the world." >"$ART/t4a.out" 2>&1
+  assert_eq "claiming text that is not in the buffer is refused" "1" "$?"
   assert_contains "refusal names stale_text" "stale_text" "$(cat "$ART/t4a.out")"
-  atm push --expect "the" --text "x" >"$ART/t4b.out" 2>&1
-  assert_eq "ambiguous text is refused" "1" "$?"
+  atm claim --expect "the" >"$ART/t4b.out" 2>&1
+  assert_eq "ambiguous text cannot be claimed" "1" "$?"
   assert_contains "refusal names ambiguous_text and the count" "ambiguous_text" "$(cat "$ART/t4b.out")"
   assert_contains "refusal counts the occurrences" "appears" "$(cat "$ART/t4b.out")"
-  atm push --expect "" --text "x" >"$ART/t4d.out" 2>&1
-  assert_eq "empty expect is refused" "1" "$?"
+  atm claim --expect "" >"$ART/t4d.out" 2>&1
+  assert_eq "empty claim expect is refused" "1" "$?"
   assert_contains "refusal names bad_arg_expect" "bad_arg_expect" "$(cat "$ART/t4d.out")"
-  assert_eq "buffer untouched by refused pushes" "$(cat demo/README.md)" "$(buffer)"
-  assert_eq "revision untouched by refused pushes" "0" "$(atm status --json | jget revision)"
+  atm push --expect "Hello from the human." --text "x" >"$ART/t4e.out" 2>&1
+  assert_eq "push without --claim is refused at the CLI" "2" "$?"
+  atm push --claim 99 --expect "Hello from the human." --text "x" >"$ART/t4f.out" 2>&1
+  assert_eq "push with an unknown claim is refused" "1" "$?"
+  assert_contains "refusal names no_such_claim" "no_such_claim" "$(cat "$ART/t4f.out")"
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "submits small diffs." --text "x" >"$ART/t4g.out" 2>&1
+  assert_eq "expect outside the claim is refused" "1" "$?"
+  assert_contains "refusal names stale_text" "stale_text" "$(cat "$ART/t4g.out")"
+  atm release --claim "$cid" >"$ART/t4h.out" 2>&1
+  assert_eq "the claim survives a refused push and releases" "0" "$?"
+  atm release --claim "$cid" >"$ART/t4i.out" 2>&1
+  assert_eq "releasing twice is refused" "1" "$?"
+  assert_eq "buffer untouched by refused claims/pushes" "$(cat demo/README.md)" "$(buffer)"
+  assert_eq "revision untouched by refused claims/pushes" "0" "$(atm status --json | jget revision)"
   stop_nvim atm-t4
 }
 
@@ -149,8 +199,11 @@ t_interrupt() {
     -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
     -c 'AgentType' || return 1
 
-  # (a) the human types INSIDE the text the agent is writing
-  atm push --expect "Hello from the human." --text "The agent is typing a long replacement." \
+  # (a) the human types INSIDE the claimed region being written
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." \
+    --text "The agent is typing a long replacement." \
     --timeout 30 >"$ART/t5a.out" 2>&1 &
   local sub=$!
   wait_for "agent text visible while it is still typing" 100 in_buffer "agent is typing a"
@@ -167,10 +220,13 @@ t_interrupt() {
   assert_not_contains "agent text removed" "agent is typing" "$(line 13)"
   assert_contains "the human's keystrokes stay" "X " "$(line 13)"
   assert_eq "the interrupted marker is shown" "True" "$(atm status --json | jget interrupted)"
+  assert_eq "the claimed region is left marked interrupted" "interrupted" "$(region_status "$cid")"
   assert_contains "interruption recorded in the audit log" $'\tinterrupt\t' "$(cat "$STATE/events.log")"
 
-  # (b) typing BEFORE the agent's text (same line) does not interrupt it
-  atm push --expect "submits small diffs." --text "applies paragraph-sized replacements." \
+  # (b) typing BEFORE the claimed text (same line) does not interrupt it
+  cid="$(claim_id "submits small diffs.")"
+  atm push --claim "$cid" --expect "submits small diffs." \
+    --text "applies paragraph-sized replacements." \
     --timeout 30 >"$ART/t5b.out" 2>&1 &
   sub=$!
   wait_for "second write visible" 100 in_buffer "applies paragraph"
@@ -192,7 +248,8 @@ t_interrupt() {
   assert_contains "human edit is in the audit log" "human_edit" "$(cat "$STATE/events.log")"
 
   # (c) a read during the agent's typing waits for it: it sees the finished text
-  atm push --expect "applies paragraph-sized replacements." \
+  cid="$(claim_id "applies paragraph-sized replacements.")"
+  atm push --claim "$cid" --expect "applies paragraph-sized replacements." \
     --text "applies replacements that are typed out slowly." --timeout 30 >/dev/null 2>&1 &
   sub=$!
   wait_for "third write in progress" 100 in_buffer "applies replace"
@@ -234,14 +291,17 @@ t_changes() {
   assert_eq "nothing new to read" "0" "$(atm changes | grep -c . || true)"
   assert_eq "--all still lists what was read" "False" "$(atm changes --all | head -1 | jf unread)"
 
-  # a write does not count as reading: the agent's push leaves the dots alone
+  # a write does not count as reading: claim+push leaves the dots alone
   remote atm-t6 ':5<CR>'
   remote atm-t6 'o'
   remote atm-t6 'just a note, not for the agent'
   remote atm-t6 '<Esc>'
   wait_for "second change recorded" 100 in_changes "not for the agent"
-  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t6a.out" 2>&1
-  assert_eq "an unrelated push" "0" "$?"
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >"$ART/t6a.out" 2>&1
+  assert_eq "an unrelated claimed push" "0" "$?"
   assert_eq "the push did not read the change" "1" "$(unread)"
   # reading the buffer with cat counts too
   atm cat README.md >/dev/null
@@ -285,6 +345,18 @@ t_ask() {
   assert_eq "ask carries the marked text" "Hello from the human." "$(printf '%s' "$ch" | jf text)"
   assert_eq "ask carries the marked lines" "13 13" \
     "$(printf '%s' "$ch" | python3 -c 'import json,sys; c=json.load(sys.stdin); print(c["first"], c["last"])')"
+  # consume takes the ask in: the change is gone, its text untouched
+  local before
+  before="$(buffer)"
+  atm consume --id "$(printf '%s' "$ch" | jf id)" >"$ART/t7a.out" 2>&1
+  assert_eq "consume accepted" "0" "$?"
+  assert_eq "consume did not edit the buffer" "$before" "$(buffer)"
+  case "$(atm changes --all)" in
+  *'"prompt": "tighten this"'*) fail_test "consumed ask still in the ledger" ;;
+  *) pass "consumed ask deleted from the ledger" ;;
+  esac
+  atm consume --id "$(printf '%s' "$ch" | jf id)" >"$ART/t7b.out" 2>&1
+  assert_eq "consuming twice is refused" "1" "$?"
   stop_nvim atm-t7
 
   # without a range it is the cursor line; old visual marks are ignored
@@ -298,6 +370,8 @@ t_ask() {
   ch="$(atm changes | head -1)"
   assert_eq "mark-less ask is the cursor line" "## Notes" "$(printf '%s' "$ch" | jf text)"
   assert_eq "mark-less ask carries its prompt" "what is this" "$(printf '%s' "$ch" | jf prompt)"
+  atm consume --id "$(printf '%s' "$ch" | jf id)" >"$ART/t7c.out" 2>&1
+  assert_eq "cursor-line ask consumes cleanly" "0" "$?"
   stop_nvim atm-t7b
 }
 
@@ -310,22 +384,26 @@ t_buffers() {
   assert_eq "second buffer text readable by name" "# Project notes" "$(atm cat RECORDING.md | sed -n 1p)"
   assert_eq "buffer count in atm cat headers" "2" "$(atm cat | grep -c '^=== buffer')"
   assert_not_contains "untouched buffer is not modified" "(modified)" "$(atm buffers)"
-  atm push --buffer RECORDING.md --expect "The service exposes a JSON API." \
+  local cid
+  cid="$(claim_id "The service exposes a JSON API." --buffer RECORDING.md)"
+  atm push --claim "$cid" --buffer RECORDING.md --expect "The service exposes a JSON API." \
     --text "The service exposes a JSON API, documented." >"$ART/t8a.out" 2>&1
   assert_eq "push into the buffer named by the agent" "0" "$?"
   assert_contains "second buffer changed" "documented." "$(atm cat RECORDING.md | sed -n 5p)"
   assert_not_contains "first buffer untouched" "documented." "$(atm cat README.md)"
   assert_contains "modified flag is published" "RECORDING.md (modified)" "$(atm buffers)"
 
-  # default target: the buffer the human changed last
+  # default target: the buffer the human changed last (claim resolves it too)
   remote atm-t8 ':b README.md<CR>'
   remote atm-t8 ':AgentType look at this buffer<CR>'
   wait_for "a change in the first buffer" 100 in_changes "look at this buffer"
-  atm push --expect "Hello from the human." --text "Hello from the agent." >"$ART/t8b.out" 2>&1
-  assert_eq "push without --buffer goes to the buffer changed last" "0" "$?"
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >"$ART/t8b.out" 2>&1
+  assert_eq "claim+push without --buffer goes to the buffer changed last" "0" "$?"
   assert_contains "landed in the first buffer" "Hello from the agent." "$(atm cat README.md)"
 
-  atm push --buffer nope.md --expect "a" --text "b" >"$ART/t8c.out" 2>&1
+  atm claim --buffer nope.md --expect "a" >"$ART/t8c.out" 2>&1
   assert_eq "unknown buffer is refused" "1" "$?"
   assert_contains "refusal names the buffer" "no shared buffer" "$(cat "$ART/t8c.out")"
 
@@ -338,10 +416,12 @@ t_buffers() {
 # --------------------------------------------- a quote must be unique
 t_ambiguous() {
   start_nvim atm-t9 demo/RECORDING.md -c 'AgentType' || return 1
-  atm push --expect "The" --text "A" >"$ART/t9a.out" 2>&1
-  assert_eq "an ambiguous quote is refused" "1" "$?"
+  atm claim --expect "The" >"$ART/t9a.out" 2>&1
+  assert_eq "an ambiguous quote cannot be claimed" "1" "$?"
   assert_contains "refusal names the ambiguity" "ambiguous_text" "$(cat "$ART/t9a.out")"
-  atm push --expect "The service" --text "A service" >"$ART/t9b.out" 2>&1
+  local cid
+  cid="$(claim_id "The service")"
+  atm push --claim "$cid" --expect "The service" --text "A service" >"$ART/t9b.out" 2>&1
   assert_eq "quoting more makes it unique" "0" "$?"
   assert_eq "the write landed there" "A service exposes a JSON API." \
     "$(atm cat RECORDING.md | sed -n 5p)"
@@ -383,7 +463,10 @@ t_wait() {
 # ---------------------------------------------------------------- human undo
 t_undo() {
   start_nvim atm-t12 demo/README.md -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "Hello from the agent." >/dev/null 2>&1
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >/dev/null 2>&1
   assert_eq "agent write applied" "0" "$?"
   remote atm-t12 'u'
   sleep 0.5
@@ -399,7 +482,10 @@ t_stop() {
   start_nvim atm-t13 demo/README.md \
     -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
     -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." \
+    --text "A long replacement being typed." --timeout 30 \
     >"$ART/t13a.out" 2>&1 &
   local sub=$!
   wait_for "write in progress" 100 in_buffer "long replacement"
@@ -418,7 +504,9 @@ t_stop() {
   start_nvim atm-t13b demo/README.md \
     -c 'lua vim.g.agent_type_typing_ms = 150; vim.g.agent_type_typing_cap_ms = 20000' \
     -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "A long replacement being typed." --timeout 30 \
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." \
+    --text "A long replacement being typed." --timeout 30 \
     >"$ART/t13c.out" 2>&1 &
   sub=$!
   wait_for "write in progress (bang)" 100 in_buffer "long replacement"
@@ -431,23 +519,36 @@ t_stop() {
   start_nvim atm-t13c demo/README.md -c 'AgentType' || return 1
   remote atm-t13c ':AgentTypeStop<CR>'
   sleep 0.4
-  atm push --expect "Hello" --text "late" >"$ART/t13d.out" 2>&1
+  atm push --claim 1 --expect "Hello" --text "late" >"$ART/t13d.out" 2>&1
   assert_eq "late push is a failed tool call" "3" "$?"
   assert_contains "late push explains why" "not active" "$(cat "$ART/t13d.out")"
   stop_nvim atm-t13c
+
+  # stopping with an unsettled approve-mode edit puts it back
+  start_nvim atm-t13d demo/README.md -c 'AgentType' -c 'AgentTypeMode approve' || return 1
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "never settled" >/dev/null 2>&1
+  assert_eq "pending edit landed" "1" "$(atm status --json | jget edits_pending)"
+  remote atm-t13d ':AgentTypeStop<CR>'
+  sleep 0.5
+  assert_contains "stop undid the pending edit" "Hello from the human." "$(saved_buffer atm-t13d)"
+  stop_nvim atm-t13d
 }
 
 # ------------------------------------------------------- agent notes
 t_note() {
   start_nvim atm-t14 demo/README.md -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "Hello from the agent." \
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
     --note "saying hello back" >"$ART/t14a.out" 2>&1
   assert_eq "write with a note" "0" "$?"
   assert_eq "the note was flashed (published in state)" "saying hello back" \
     "$(atm status --json | jf note.text)"
 
   # notes are capped at 80 bytes, like everything else in the protocol
-  atm push --expect "Hello from the agent." --text "Hi." \
+  cid="$(claim_id "Hello from the agent.")"
+  atm push --claim "$cid" --expect "Hello from the agent." --text "Hi." \
     --note "$(python3 -c 'print("x" * 81)')" >"$ART/t14b.out" 2>&1
   assert_eq "oversized note is refused" "1" "$?"
   assert_contains "size limit reason" "too_large" "$(cat "$ART/t14b.out")"
@@ -461,8 +562,8 @@ t_note() {
   assert_eq "a note-only answer" "0" "$?"
   assert_eq "a note-only answer leaves the buffer as it was" "$before" "$(buffer)"
   assert_eq "the comment is shown" "it greets the reader" "$(atm status --json | jf note.text)"
-  assert_contains "the comment stays readable in :messages" "agent: it greets the reader" \
-    "$(rexpr atm-t14 'execute("messages")')"
+  assert_contains "the comment is journalled in events.log" "agent: it greets the reader" \
+    "$(cat "$STATE/events.log")"
   atm note "$(python3 -c 'print("x" * 81)')" >"$ART/t14d.out" 2>&1
   assert_contains "an oversized comment is refused" "too_large" "$(cat "$ART/t14d.out")"
   stop_nvim atm-t14
@@ -471,22 +572,30 @@ t_note() {
 # ------------------------------------------- limits and missing preconditions
 t_limits() {
   start_nvim atm-t15 demo/README.md -c 'AgentType' || return 1
-  atm push --expect "Hello from the human." --text "$(python3 -c 'print("x" * 5000)')" >"$ART/t15a.out" 2>&1
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." \
+    --text "$(python3 -c 'print("x" * 5000)')" >"$ART/t15a.out" 2>&1
   assert_eq "oversized push is rejected" "1" "$?"
   assert_contains "size limit reason" "too_large" "$(cat "$ART/t15a.out")"
   assert_not_contains "oversized push changed nothing" "xxxx" "$(buffer)"
+  atm release --claim "$cid" >/dev/null 2>&1
 
-  atm type "too early" >"$ART/t15b.out" 2>&1
-  assert_eq "typing before any push is refused" "1" "$?"
-  assert_contains "refusal explains push comes first" "no_position" "$(cat "$ART/t15b.out")"
+  atm push --expect "Hello from the human." --text "too early" >"$ART/t15b.out" 2>&1
+  assert_eq "pushing before any claim is refused at the CLI" "2" "$?"
+  atm push --claim 99 --expect "Hello from the human." --text "too early" >"$ART/t15b.out" 2>&1
+  assert_eq "pushing with no such claim is refused" "1" "$?"
+  assert_contains "refusal explains the claim comes first" "no_such_claim" "$(cat "$ART/t15b.out")"
 
   remote atm-t15 ':e demo/RECORDING.md<CR>'
   remote atm-t15 ':AgentType two buffers now<CR>'
   wait_for "second buffer shared" 100 bash -c 'bin/atm buffers | grep -q RECORDING'
-  atm push --expect "Hello from the human." --text "x" >"$ART/t15c.out" 2>&1
-  assert_eq "without --buffer the write targets the buffer changed last" "1" "$?"
+  atm claim --expect "Hello from the human." >"$ART/t15c.out" 2>&1
+  assert_eq "without --buffer the claim targets the buffer changed last" "1" "$?"
   assert_contains "so text of the other buffer is not found there" "stale_text" "$(cat "$ART/t15c.out")"
-  atm push --expect "Errors come back as plain text" --text "Errors come back as JSON" >"$ART/t15d.out" 2>&1
+  cid="$(claim_id "Errors come back as plain text")"
+  atm push --claim "$cid" --expect "Errors come back as plain text" \
+    --text "Errors come back as JSON" >"$ART/t15d.out" 2>&1
   assert_eq "text of that buffer is found" "0" "$?"
   assert_contains "landed in that buffer" "come back as JSON" "$(atm cat RECORDING.md)"
   stop_nvim atm-t15
@@ -496,9 +605,11 @@ t_limits() {
 t_typing_speed() {
   # animated: 80 ms/char, capped at the default 700 ms per write
   start_nvim atm-t17 demo/README.md -c 'lua vim.g.agent_type_typing_ms = 80' -c 'AgentType' || return 1
-  local t0 t1 delta
+  local t0 t1 delta cid
+  cid="$(claim_id "Hello from the human.")"
   t0="$(now_ms)"
-  atm push --expect "Hello from the human." --text "abcdefghijklmnopqrst" >/dev/null 2>&1
+  atm push --claim "$cid" --expect "Hello from the human." --text "abcdefghijklmnopqrst" \
+    >/dev/null 2>&1
   t1="$(now_ms)"
   delta=$((t1 - t0))
   assert_eq "animated write bumps revision once" "1" "$(atm status --json | jget revision)"
@@ -512,8 +623,10 @@ t_typing_speed() {
 
   # instant: speed 0 disables the animation
   start_nvim atm-t17b demo/README.md -c 'lua vim.g.agent_type_typing_ms = 0' -c 'AgentType' || return 1
+  cid="$(claim_id "Hello from the human.")"
   t0="$(now_ms)"
-  atm push --expect "Hello from the human." --text "abcdefghijklmnopqrst" >/dev/null 2>&1
+  atm push --claim "$cid" --expect "Hello from the human." --text "abcdefghijklmnopqrst" \
+    >/dev/null 2>&1
   t1="$(now_ms)"
   delta=$((t1 - t0))
   if [ "$delta" -le 500 ]; then
@@ -545,11 +658,15 @@ calls = [
     json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
     json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list"}),
     call(1, "atm_buffers", {}),
-    call(2, "atm_push", {"expect": "Hello from the human.", "text": "via mcp", "note": "via mcp"}),
-    call(3, "atm_cat", {"buffer": "README.md"}),
-    call(4, "atm_changes", {}),
-    call(5, "atm_note", {"note": "nothing pending"}),
-    call(6, "atm_push", {"expect": "not there", "text": "x"}),
+    # fresh session: the first claim gets id 1
+    call(2, "atm_claim", {"expect": "Hello from the human."}),
+    call(3, "atm_push", {"claim": 1, "expect": "Hello from the human.",
+                         "text": "via mcp", "note": "via mcp"}),
+    call(4, "atm_cat", {"buffer": "README.md"}),
+    call(5, "atm_changes", {}),
+    call(6, "atm_note", {"note": "nothing pending"}),
+    call(7, "atm_claim", {"expect": "not there"}),
+    call(8, "atm_push", {"claim": 99, "expect": "not there", "text": "x"}),
 ]
 proc = subprocess.run(
     [sys.executable, str(repo / "bin" / "atm"), "mcp"],
@@ -560,15 +677,19 @@ info = replies[0]["result"]
 # the server teaches the agent to listen and judge, not just to write
 assert "Listen first, act second" in info["instructions"], info
 tools = {t["name"] for t in replies[9]["result"]["tools"]}
-assert tools == {"atm_status", "atm_buffers", "atm_cat", "atm_changes", "atm_note",
-                 "atm_push", "atm_type", "atm_wait"}, tools
+assert tools == {"atm_status", "atm_buffers", "atm_cat", "atm_changes", "atm_consume",
+                 "atm_claim", "atm_push", "atm_release", "atm_note",
+                 "atm_notifications", "atm_wait"}, tools
 assert "README.md" in replies[1]["result"]["content"][0]["text"], replies[1]
-assert json.loads(replies[2]["result"]["content"][0]["text"])["ok"] is True, replies[2]
-assert "via mcp" in replies[3]["result"]["content"][0]["text"], replies[3]
-assert "no unread changes" in replies[4]["result"]["content"][0]["text"], replies[4]
-assert json.loads(replies[5]["result"]["content"][0]["text"])["ok"] is True, replies[5]
-assert replies[6]["result"].get("isError") is True, replies[6]
-assert "stale_text" in replies[6]["result"]["content"][0]["text"], replies[6]
+assert json.loads(replies[2]["result"]["content"][0]["text"])["claim_id"] == 1, replies[2]
+assert json.loads(replies[3]["result"]["content"][0]["text"])["ok"] is True, replies[3]
+assert "via mcp" in replies[4]["result"]["content"][0]["text"], replies[4]
+assert "no unread changes" in replies[5]["result"]["content"][0]["text"], replies[5]
+assert json.loads(replies[6]["result"]["content"][0]["text"])["ok"] is True, replies[6]
+assert replies[7]["result"].get("isError") is True, replies[7]
+assert "stale_text" in replies[7]["result"]["content"][0]["text"], replies[7]
+assert replies[8]["result"].get("isError") is True, replies[8]
+assert "no_such_claim" in replies[8]["result"]["content"][0]["text"], replies[8]
 print("mcp live ok")
 EOF
   assert_eq "mcp tools drove the live buffer" "0" "$?"
@@ -763,6 +884,81 @@ EOF2
   stop_nvim atm-t20f
 }
 
+# ------------------------------------------------- approve mode (post-edit settle)
+t_approve() {
+  start_nvim atm-t22 demo/README.md -c 'AgentType' -c 'AgentTypeMode approve' || return 1
+  assert_eq "approve mode is opt-in" "approve" "$(atm status --json | jget mode)"
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >"$ART/t22a.json" 2>&1
+  assert_eq "claimed push lands in approve mode" "0" "$?"
+  assert_eq "push answers pending_approval" "True" "$(jf pending_approval <"$ART/t22a.json")"
+  assert_contains "text is already in the buffer" "Hello from the agent." "$(buffer)"
+  assert_eq "region awaits approval" "pending" "$(region_status "$cid")"
+  assert_eq "state counts the pending edit" "1" "$(atm status --json | jget edits_pending)"
+  assert_contains "edit_pending is in the feed" '"kind": "edit_pending"' "$(atm notifications)"
+
+  # hover the cursor in the region: the hint shows, undo takes it back
+  remote atm-t22 ':13<CR>'
+  remote atm-t22 '0'
+  sleep 0.5
+  local hints
+  hints="$(rexpr atm-t22 'luaeval("#vim.api.nvim_buf_get_extmarks(0, vim.api.nvim_create_namespace(\"agent_type\"), 0, -1, {})")')"
+  if [ "$hints" -ge 1 ] 2>/dev/null; then
+    pass "approve hint extmark shown with cursor in region ($hints)"
+  else
+    fail_test "approve hint missing (got [$hints])"
+  fi
+  remote atm-t22 ':AgentTypeUndoEdit<CR>'
+  sleep 0.5
+  assert_contains "undo restored the original text" "Hello from the human." "$(line 13)"
+  assert_eq "no pending edits after undo" "0" "$(atm status --json | jget edits_pending)"
+  assert_eq "region gone after undo" "None" "$(region_status "$cid")"
+  assert_contains "edit_undone is in the feed" '"kind": "edit_undone"' "$(atm notifications)"
+
+  # again, then approve: text stays, region becomes sticky
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." --text "Hello from the agent." \
+    >/dev/null 2>&1
+  remote atm-t22 ':13<CR>'
+  remote atm-t22 '0'
+  remote atm-t22 ':AgentTypeApprove<CR>'
+  sleep 0.5
+  assert_eq "no pending edits after approve" "0" "$(atm status --json | jget edits_pending)"
+  assert_eq "approved region is sticky" "sticky" "$(region_status "$cid")"
+  assert_contains "approved text stays" "Hello from the agent." "$(line 13)"
+  assert_contains "edit_approved is in the feed" '"kind": "edit_approved"' "$(atm notifications)"
+
+  # in auto mode a human edit inside a sticky region clears its gutter too
+  remote atm-t22 ':AgentTypeMode auto<CR>'
+  cid="$(claim_id "Hello from the agent.")"
+  atm push --claim "$cid" --expect "Hello from the agent." --text "Hello again." >/dev/null 2>&1
+  assert_eq "auto write is sticky" "sticky" "$(region_status "$cid")"
+  remote atm-t22 ':13<CR>'
+  remote atm-t22 'A'
+  remote atm-t22 '!'
+  remote atm-t22 '<Esc>'
+  sleep 1
+  assert_eq "human edit inside cleared the sticky gutter" "None" "$(region_status "$cid")"
+
+  # saving settles a pending edit onto disk (pending -> sticky); a second
+  # save then clears the sticky gutter. Saved via :saveas into /state so
+  # the mounted repo file stays untouched.
+  remote atm-t22 ':AgentTypeMode approve<CR>'
+  cid="$(claim_id "Hello again.!")"
+  atm push --claim "$cid" --expect "Hello again.!" --text "Hello saved." >/dev/null 2>&1
+  assert_eq "edit pending before save" "pending" "$(region_status "$cid")"
+  remote atm-t22 ':saveas /state/saved-copy.md<CR>'
+  sleep 0.8
+  assert_eq "save settled pending to sticky" "sticky" "$(region_status "$cid")"
+  assert_contains "edit_saved is in the feed" '"kind": "edit_saved"' "$(atm notifications)"
+  remote atm-t22 ':w<CR>'
+  sleep 0.8
+  assert_eq "second save cleared the sticky gutter" "None" "$(region_status "$cid")"
+  stop_nvim atm-t22
+}
+
 t_view_kept() {
   say "the agent typing above the human's cursor never moves the human's line on screen"
   start_nvim atm-t21 demo/README.md -c 'AgentType' || return 1
@@ -779,7 +975,9 @@ t_view_kept() {
   assert_eq "human cursor on its line" "pad 7" "$before_text"
 
   # five lines typed above the human's line
-  atm push --expect "Hello from the human." \
+  local cid
+  cid="$(claim_id "Hello from the human.")"
+  atm push --claim "$cid" --expect "Hello from the human." \
     --text $'Hello from the agent.\nline a\nline b\nline c\nline d\nline e' >"$ART/t21a.json" 2>&1
   assert_eq "push above the human succeeded" "0" "$?"
   assert_eq "human still on the same text" "pad 7" "$("${rexpr[@]}" 'getline(".")')"
@@ -787,7 +985,8 @@ t_view_kept() {
     "$("${rexpr[@]}" 'winline()')"
 
   # and lines removed above the human's line
-  atm push --expect $'line a\nline b\nline c\n' --text "" >"$ART/t21b.json" 2>&1
+  cid="$(claim_id $'line a\nline b\nline c\n')"
+  atm push --claim "$cid" --expect $'line a\nline b\nline c\n' --text "" >"$ART/t21b.json" 2>&1
   assert_eq "delete above the human succeeded" "0" "$?"
   assert_eq "human still on the same text after the delete" "pad 7" "$("${rexpr[@]}" 'getline(".")')"
   assert_eq "human line stayed on its screen row while lines were removed" "$before_row" \
@@ -795,7 +994,7 @@ t_view_kept() {
   stop_nvim atm-t21
 }
 
-SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_ambiguous t_wait t_undo t_stop t_note t_limits t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd t_view_kept)
+SCENARIOS=(t_iso t_start t_push t_stale t_interrupt t_changes t_ask t_buffers t_ambiguous t_wait t_undo t_stop t_note t_limits t_typing_speed t_mcp_live t_install_mcp t_mcp_cmd t_view_kept t_approve)
 # run_tests.sh t_push t_view_kept — only those scenarios
 if [ "$#" -gt 0 ]; then
   SCENARIOS=("$@")

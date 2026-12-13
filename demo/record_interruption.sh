@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Record the interruption showcase gif (kept out of the README on purpose):
 # the agent is typing a rewrite and you type INTO the text it is writing.
-# nvim stops the write and undoes it (your words stay), the @agent marker
-# turns red ("interrupted"), the agent's call fails, and it re-reads and
-# writes again.
+# nvim stops the write and undoes it (your words stay), the A gutter on
+# the claimed region turns red, the agent's call fails, and it re-reads
+# and writes again.
 # Result: demo/interruption.gif
 set -uo pipefail
 

@@ -18,9 +18,13 @@ session anywhere under type-with-me/ is used instead.
     changes.json         -> [{id, buffer, first, last, text, prompt?, unread, version}]
 
 Ops (text is the address; the agent never sends a position):
-    push    {expect, text, buf?, note?}   replace text that must match once
-    type    {text, buf?, note?}           keep typing where a write ended
-    note    {note}                        a comment for the human, nothing typed
+    claim   {expect, buf?, change?, insert_after?}  anchor the region the
+                                      agent may write into (interruption border)
+    push    {claim, expect, text, note?}  write inside one claimed region
+    release {claim}                   give a claim back, unwritten
+    consume {id}                      take an ask in: delete that change,
+                                      never edit its text
+    note    {note}                    a comment for the human, nothing typed
     read    {changes: [{id, version}]}    the agent read these (their dots go)
 
 The quoted text is the only check a write needs: if the human changed it
@@ -38,6 +42,7 @@ import re
 import secrets
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -51,6 +56,7 @@ NOTIFICATIONS = "notifications.jsonl"
 CHANGES = "changes.json"
 APP_DIRNAME = "type-with-me"
 SERVER_NAME = "agent-type"
+NOTE_BYTES = 80
 
 
 class AtmError(Exception):
@@ -121,16 +127,45 @@ def list_sessions(root: Path | None = None) -> list[tuple[Path, dict[str, Any]]]
             continue
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             continue
         out.append((d, state))
     return out
 
 
+def stale_heartbeat(state: dict[str, Any], max_age_s: float = 30.0) -> bool:
+    """Return True when the state's heartbeat is too old (or untrustworthy).
+
+    `updated_at` is republished about once a second by a live nvim. A stamp
+    that is present but unparseable, or implausibly in the future, cannot be
+    trusted either — fail closed on those, open only when absent (state
+    files written before heartbeats existed).
+    """
+    raw = state.get("updated_at")
+    if raw is None or raw == "":
+        return False
+    if not isinstance(raw, str):
+        return True
+    stamp = None
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S.%fZ"):
+        try:
+            stamp = datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+            break
+        except ValueError:
+            continue
+    if stamp is None:
+        try:
+            stamp = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return True
+    age = (datetime.now(timezone.utc) - stamp).total_seconds()
+    return age > max_age_s or age < -max_age_s
+
+
 def find_dir(explicit: str | os.PathLike[str] | None = None) -> Path:
     """Locate the session dir: explicit path, $ATM_DIR, this project, or the single active one."""
     if explicit is not None:
-        d = Path(explicit)
+        d = Path(explicit).resolve()
         if not (d / STATE).is_file():
             raise NoSessionError(f"no session state in {d}")
         return d
@@ -159,12 +194,16 @@ def load_state(d: Path) -> dict[str, Any]:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise NoSessionError(f"no session state at {path}") from exc
+    except UnicodeDecodeError as exc:
+        raise AtmError(f"corrupt state file {path}: {exc}") from exc
     except OSError as exc:
         raise AtmError(f"cannot read {path}: {exc}") from exc
     try:
         state = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise AtmError(f"corrupt state file {path}: {exc}") from exc
+    if not isinstance(state, dict):
+        raise AtmError(f"corrupt state file {path}: not a JSON object")
     if not state.get("active"):
         reason = state.get("reason", "stopped")
         raise NoSessionError(f"session is not active (reason: {reason})")
@@ -180,9 +219,14 @@ def resolve_buffer(state: dict[str, Any], name: str | int) -> int:
     """Return the buffer number a name refers to (nr, file name, or path suffix)."""
     want = str(name)
     buffers = buffers_of(state)
+    if want.isdigit():
+        by_nr = [b for b in buffers if str(b.get("nr")) == want]
+        if len(by_nr) == 1:
+            return int(by_nr[0]["nr"])
     exact = [b for b in buffers if want in (str(b.get("nr")), b.get("bufname"), b.get("name"))]
     if not exact:
-        exact = [b for b in buffers if (b.get("name") or "").endswith("/" + want)]
+        suffix = want if want.startswith("/") else "/" + want
+        exact = [b for b in buffers if (b.get("name") or "").endswith(suffix)]
     if len(exact) == 1:
         return int(exact[0]["nr"])
     if not exact:
@@ -214,7 +258,42 @@ def raise_on_reject(resp: dict[str, Any]) -> dict[str, Any]:
     err = resp.get("error", "unknown_error")
     detail = resp.get("detail")
     msg = f"edit rejected: {err}" + (f" — {detail}" if detail else "")
+    if resp.get("reverted"):
+        msg += " (reverted)"
     raise AtmError(msg)
+
+
+def _effective_timeout(state: dict[str, Any], op: str, timeout: float) -> float:
+    """Return the submit timeout, extended past the published typing cap for pushes."""
+    if op != "push":
+        return timeout
+    cap = state.get("typing_cap_ms")
+    if isinstance(cap, (int, float)):
+        return max(timeout, cap / 1000 + 5)
+    return timeout
+
+
+def _read_resp(resp_path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """Return (response, was_undecodable) for a response file, if readable yet."""
+    if not resp_path.is_file():
+        return None, False
+    try:
+        resp = json.loads(resp_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None, True  # still being written (or corrupt: caller tracks it)
+    return (resp, False) if isinstance(resp, dict) else (None, True)
+
+
+def _raise_if_stale(state: dict[str, Any], *, mid_request: bool) -> None:
+    """Raise NoSessionError when the session heartbeat has gone stale."""
+    if not stale_heartbeat(state):
+        return
+    where = (
+        "mid-request; the request may still land — check with atm cat"
+        if mid_request
+        else "nvim may have crashed or be blocked on a prompt"
+    )
+    raise NoSessionError(f"session is not responding (stale heartbeat — {where})")
 
 
 def submit(
@@ -222,38 +301,81 @@ def submit(
     op: str,
     args: dict[str, Any] | None = None,
     *,
-    timeout: float = 15.0,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     """Hand one op to nvim and wait for its answer.
 
     nvim answers requests in the order they arrived, one at a time, and
     holds the rest while a write is being typed.
     """
-    load_state(d)  # fails fast when no session is running
+    state = load_state(d)  # fails fast when no session is running
+    _raise_if_stale(state, mid_request=False)
+    if timeout is None:
+        timeout = _effective_timeout(state, op, 15.0)
     rid = f"{time.time_ns():020d}-{secrets.token_hex(4)}"
-    _atomic_write(d / f"req-{rid}.json", json.dumps({"op": op, "args": args or {}}))
+    # the session token fences a restarted session's ids from a stale agent
+    req = {"op": op, "args": args or {}}
+    if state.get("session") is not None:
+        req["session"] = state["session"]
+    _atomic_write(d / f"req-{rid}.json", json.dumps(req))
     resp_path = d / f"resp-{rid}.json"
+    req_path = d / f"req-{rid}.json"
     deadline = time.monotonic() + timeout
+    saw_bad_resp = False
+    last_check = time.monotonic()
     while time.monotonic() < deadline:
-        if resp_path.is_file():
-            try:
-                resp = json.loads(resp_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                resp = None  # still being written
-            if isinstance(resp, dict):
-                resp_path.unlink(missing_ok=True)
-                return resp
+        if time.monotonic() - last_check >= 1.0:
+            # death mid-submit should fail fast, not burn the whole timeout;
+            # a still-queued request is taken back so it cannot land late
+            last_check = time.monotonic()
+            if stale_heartbeat(load_state(d)):
+                if req_path.is_file():
+                    req_path.unlink(missing_ok=True)
+                    raise NoSessionError(
+                        "session stopped responding mid-request (stale heartbeat); "
+                        "the request was taken back and will not be applied"
+                    )
+                raise NoSessionError(
+                    "session stopped responding mid-request (stale heartbeat); "
+                    "the request may still land — check with atm cat"
+                )
+        resp, bad = _read_resp(resp_path)
+        saw_bad_resp = saw_bad_resp or bad
+        if resp is not None:
+            resp_path.unlink(missing_ok=True)
+            return resp
         time.sleep(0.02)
-    (d / f"req-{rid}.json").unlink(missing_ok=True)  # never applied late
+    if req_path.is_file():
+        req_path.unlink(missing_ok=True)  # never applied late
+        raise SubmitTimeoutError(
+            f"nvim did not answer {op} within {timeout}s (is nvim running and "
+            "responsive? check for a Press-ENTER prompt in its window — queued "
+            "requests are answered once it is dismissed; this one was taken back)"
+        )
+    if saw_bad_resp:
+        raise AtmError(f"corrupt response for {op}: {resp_path} is not valid JSON")
     raise SubmitTimeoutError(
-        f"nvim did not answer {op} within {timeout}s (is nvim running and responsive?)"
+        f"nvim did not answer {op} within {timeout}s, but it had already "
+        "started the request: the write may still land — check with atm cat "
+        "before retrying (a Press-ENTER prompt in nvim also delays the answer)"
     )
 
 
 def wait_idle(d: Path, timeout: float = 60.0) -> None:
     """Wait until the agent is not typing, so a read sees the finished text."""
+    cap = load_state(d).get("typing_cap_ms")
+    if isinstance(cap, (int, float)):
+        timeout = max(timeout, cap / 1000 + 5)
     deadline = time.monotonic() + timeout
-    while load_state(d).get("writing"):
+    while True:
+        state = load_state(d)
+        if stale_heartbeat(state):
+            raise NoSessionError(
+                "session is not responding (stale heartbeat — nvim may have "
+                "crashed or be blocked on a prompt)"
+            )
+        if not state.get("writing"):
+            return
         if time.monotonic() >= deadline:
             raise SubmitTimeoutError(f"still typing after {timeout}s")
         time.sleep(0.05)
@@ -265,43 +387,90 @@ def push(
     text: str,
     *,
     extra: dict[str, Any] | None = None,
-    timeout: float = 15.0,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Replace `expect` (must be in the buffer exactly once) with `text`.
+    """Replace `expect` with `text`, inside one claimed region.
 
-    `extra` narrows the call: {"buf": nr} picks the buffer, and {"note": str}
-    is a short comment shown to the human with the write.
+    The agent may only write inside a region it claimed first: `extra` must
+    carry {"claim": id} (plus optional {"note": str} shown to the human).
+    `expect` must occur exactly once inside the claim — or be empty for an
+    insertion claim (zero width, anchored after quoted text), where the
+    text is typed at the claim point.
     """
-    if not expect:
-        raise AtmError("edit rejected: bad_arg_expect — quote the text to replace with --expect")
-    return raise_on_reject(
-        submit(d, "push", {"expect": expect, "text": text, **(extra or {})}, timeout=timeout)
-    )
+    opts = dict(extra or {})
+    claim = opts.get("claim")
+    if claim is None:
+        raise AtmError(
+            "edit rejected: bad_arg_claim — claim a region first "
+            "(atm claim --expect ...), then push --claim <id>"
+        )
+    opts["claim"] = int(claim)
+    _check_note_text(opts.get("note"))
+    args = {"expect": expect, "text": text, **opts}
+    return raise_on_reject(submit(d, "push", args, timeout=timeout))
 
 
-def type_text(
+def claim(
     d: Path,
-    text: str,
+    expect: str,
     *,
-    buf: int | None = None,
-    note: str | None = None,
-    timeout: float = 15.0,
+    extra: dict[str, Any] | None = None,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
-    """Keep typing word-sized `text` where the last write ended."""
-    if not text:
-        raise AtmError("edit rejected: bad_arg_text (empty)")
-    args: dict[str, Any] = {"text": text}
-    if buf is not None:
-        args["buf"] = buf
-    if note is not None:
-        args["note"] = note
-    return raise_on_reject(submit(d, "type", args, timeout=timeout))
+    """Claim the region the agent may write into, quoting current text.
+
+    `expect` must occur exactly once in the buffer (or once inside one
+    change's lines, via extra {"change": id}; extra may also carry
+    {"buf": nr} and {"insert_after": true}). By default the claim covers
+    that text (a replacement region); with insert_after it is a zero-width
+    point just after it, for typing an answer below a line. Claiming
+    changes no buffer text. The response carries the claim id for `push`.
+    An empty `expect` is allowed only with insert_after on an empty buffer
+    (its single insert point); the plugin enforces that case.
+    """
+    if not expect and not (extra or {}).get("insert_after"):
+        raise AtmError(
+            "edit rejected: bad_arg_expect — quote the text to claim with --expect "
+            '(on an empty buffer, claim --expect "" --insert-after instead)'
+        )
+    args = {"expect": expect, **(extra or {})}
+    if "change" in args:
+        args["change"] = int(args["change"])
+    return raise_on_reject(submit(d, "claim", args, timeout=timeout))
 
 
-def note(d: Path, text: str, *, timeout: float = 15.0) -> dict[str, Any]:
+def release(d: Path, claim_id: int, *, timeout: float | None = None) -> dict[str, Any]:
+    """Give a claim back without writing into it."""
+    return raise_on_reject(submit(d, "release", {"claim": int(claim_id)}, timeout=timeout))
+
+
+def consume(d: Path, change_id: int, *, timeout: float | None = None) -> dict[str, Any]:
+    """Take an ask in: delete that change, never edit its text.
+
+    The change must carry a :AgentType prompt. This is the one
+    delete-without-edit — the step between reading an ask and claiming a
+    region to act on it.
+    """
+    return raise_on_reject(submit(d, "consume", {"id": int(change_id)}, timeout=timeout))
+
+
+def _check_note_text(note: object) -> None:
+    """Reject notes that are not one line of at most NOTE_BYTES bytes."""
+    if note is None:
+        return
+    if not isinstance(note, str) or "\n" in note or "\r" in note:
+        raise AtmError(
+            "edit rejected: bad_arg_note — one line only: keep the note to a single line"
+        )
+    if len(note.encode("utf-8")) > NOTE_BYTES:
+        raise AtmError(f"edit rejected: too_large — at most {NOTE_BYTES} bytes per note")
+
+
+def note(d: Path, text: str, *, timeout: float | None = None) -> dict[str, Any]:
     """Show the human a comment (at most 80 bytes) without touching the text."""
     if not text:
         raise AtmError("edit rejected: bad_arg_note — pass the comment")
+    _check_note_text(text)
     return raise_on_reject(submit(d, "note", {"note": text}, timeout=timeout))
 
 
@@ -310,13 +479,24 @@ def changes(d: Path, *, include_read: bool = False) -> list[dict[str, Any]]:
     path = d / CHANGES
     if not path.is_file():
         return []
-    out = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        out = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise AtmError(
+            f"corrupt changes file {path}: {exc} "
+            "(the plugin rewrites it on the next human edit — retry then; "
+            "atm cat still works)"
+        ) from exc
     if not isinstance(out, list):
-        return []
-    return [c for c in out if include_read or c.get("unread")]
+        raise AtmError(
+            f"corrupt changes file {path}: expected a list, got {type(out).__name__} "
+            "(the plugin rewrites it on the next human edit — retry then; "
+            "atm cat still works)"
+        )
+    return [c for c in out if isinstance(c, dict) and (include_read or c.get("unread"))]
 
 
-def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float = 15.0) -> None:
+def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float | None = None) -> None:
     """Tell nvim the agent read these changes, so their dots go.
 
     Best effort: the agent has the text either way, so a session that does
@@ -331,13 +511,25 @@ def mark_read(d: Path, found: list[dict[str, Any]], *, timeout: float = 15.0) ->
         log.debug("could not mark changes read: %s", exc)
 
 
+def _event_n(obj: object) -> int | None:
+    """Return the notification index of a parsed line, or None when it has none."""
+    if not isinstance(obj, dict):
+        return None
+    raw = obj.get("n", 0)
+    return raw if type(raw) is int else None
+
+
 def notifications(d: Path, after: int = 0) -> list[dict[str, Any]]:
     """All notifications with n > after, in order."""
     out: list[dict[str, Any]] = []
     path = d / NOTIFICATIONS
     if not path.is_file():
         return out
-    for raw in path.read_text(encoding="utf-8").splitlines():
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return out
+    for raw in text.splitlines():
         line = raw.strip()
         if not line:
             continue
@@ -345,7 +537,8 @@ def notifications(d: Path, after: int = 0) -> list[dict[str, Any]]:
             obj = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if int(obj.get("n", 0)) > after:
+        n = _event_n(obj)
+        if n is not None and n > after:
             out.append(obj)
     return out
 
@@ -353,20 +546,83 @@ def notifications(d: Path, after: int = 0) -> list[dict[str, Any]]:
 def notification_count(d: Path) -> int:
     """Highest notification index so far (0 when none)."""
     got = notifications(d)
-    return got[-1]["n"] if got else 0
+    if not got:
+        return 0
+    n = _event_n(got[-1])
+    return n if n is not None else 0
+
+
+def _session_at(d: Path) -> tuple[str, object]:
+    """Return (status, session id): live, ended, stale, or unknown (corrupt blip)."""
+    try:
+        state = load_state(d)
+    except NoSessionError:
+        return "ended", None
+    except AtmError:
+        return "unknown", None  # corrupt blip: caller keeps its last known id
+    if stale_heartbeat(state):
+        return "stale", None
+    return "live", state.get("session")
+
+
+def _poll_feed(path: Path, offset: int, after: int) -> tuple[dict[str, Any] | None, int]:
+    """Read complete new feed lines; return (first event past `after`, new offset)."""
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() < offset:
+                offset = 0  # feed was truncated/restarted under us
+            fh.seek(offset)
+            chunk = fh.read()
+    except OSError:
+        return None, offset
+    last_nl = chunk.rfind(b"\n")
+    if last_nl < 0:
+        return None, offset
+    complete = chunk[: last_nl + 1]
+    offset += last_nl + 1
+    for line in complete.decode("utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        n = _event_n(obj)
+        if n is not None and n > after:
+            return obj, offset
+    return None, offset
 
 
 def wait(d: Path, after: int, timeout: float | None = None) -> dict[str, Any]:
     """Block until a notification with n > after appears and return it.
 
     Every human event counts: an edit, an ask, the session stopping.
-    Without `timeout` this waits indefinitely.
+    Without `timeout` this waits indefinitely — unless the session ends or
+    is replaced underneath the wait, which returns a synthetic
+    `session_stop` event instead of hanging forever. Reads only the new
+    tail of the feed each poll (a long session's feed is not reparsed).
     """
+    _, session_id = _session_at(d)
+    if after > notification_count(d):
+        # a cursor from beyond this feed's end belongs to an older session
+        return {"kind": "session_stop", "reason": "session_changed", "n": 0}
+    path = d / NOTIFICATIONS
+    offset = 0
     deadline = time.monotonic() + timeout if timeout else None
     while True:
-        got = notifications(d, after)
-        if got:
-            return got[0]
+        status, current = _session_at(d)
+        if status == "ended":
+            return {"kind": "session_stop", "reason": "session_ended", "n": after}
+        if status == "stale":
+            return {"kind": "session_stop", "reason": "stale_heartbeat", "n": after}
+        if session_id is None:
+            session_id = current
+        elif current is not None and current != session_id:
+            return {"kind": "session_stop", "reason": "session_changed", "n": 0}
+        event, offset = _poll_feed(path, offset, after)
+        if event is not None:
+            return event
         if deadline is not None and time.monotonic() >= deadline:
             raise SubmitTimeoutError(f"no notification after n={after} within {timeout}s")
         time.sleep(0.05)

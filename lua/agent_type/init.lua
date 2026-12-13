@@ -6,7 +6,7 @@ local util = require("agent_type.util")
 
 local M = {}
 
-M.version = "0.3.0"
+M.version = "0.5.0"
 
 -- The directory this plugin was installed into (its bin/ holds the agent CLI).
 M.root = util.plugin_root()
@@ -27,6 +27,30 @@ end
 -- Send `range` ({line1, line2}, or nil for the cursor line) to the agent.
 function M.ask(prompt, range)
   return session.ask(prompt, range)
+end
+
+function M.approve_edit(id)
+  return session.approve_edit(id)
+end
+
+function M.undo_edit(id)
+  return session.undo_edit(id)
+end
+
+function M.set_mode(mode)
+  return session.set_mode(mode)
+end
+
+function M.mode()
+  return session.mode()
+end
+
+function M.notify(msg, level)
+  return session.notify(msg, level)
+end
+
+function M.wire_mcp()
+  return session.wire_mcp()
 end
 
 -- internal, for tests

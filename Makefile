@@ -60,8 +60,9 @@ run: build image
 	@echo ""
 	@echo "=== agent side (from this repo, in another window) ==="
 	@echo "  bin/atm status && bin/atm cat        # see what the human sees"
-	@echo "  bin/atm push --expect \"Hello from the human.\" --text \"Hello from the agent.\""
-	@echo "  bin/atm wait                          # block until the human edits or asks"
+	@echo "  bin/atm claim --expect \"Hello from the human.\"   # -> claim id, then:"
+	@echo "  bin/atm push --claim <id> --expect \"Hello from the human.\" --text \"Hello from the agent.\""
+	@echo "  bin/atm wait                          # block until the human edits, asks or stops"
 	@echo ""
 	@sandbox/nvim-docker nvim demo/README.md -c 'AgentType'
 

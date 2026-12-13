@@ -37,8 +37,6 @@ wait_change() { # $1 = text the human finished typing (a change holds it)
   rec_die "the change '$1' never showed up"
 }
 
-buffer_line_of() { bin/atm cat RECORDING.md | grep -nF -- "$1" | head -1 | cut -d: -f1; }
-
 wait_writes() { # $1 = number of completed agent writes to wait for
   local i count
   for i in $(seq 1 300); do
@@ -97,7 +95,7 @@ rec_session() {
   for i in $(seq 1 100); do
     if bin/atm status >/dev/null 2>&1; then
       sleep 0.3
-      keys Escape # dismiss the start message's "Press ENTER" prompt
+      keys Escape # flush any pending input before driving the demo
       return 0
     fi
     sleep 0.1

@@ -2,7 +2,7 @@
 # Record the README showcase gif. You type a comment on the intro — no
 # command, no marker — and the agent replaces it with the rewrite, typed
 # live. While it types, you ask a question further down; the agent answers
-# with only a comment in the status line. Both cursors are drawn: orange is
+# with only a comment on screen. Both cursors are drawn: orange is
 # you, green is the agent.
 # Result: demo/recording.gif
 set -uo pipefail
@@ -49,9 +49,9 @@ keys O
 type_slow "$QUESTION"
 keys Escape
 
-echo "== the agent answers the question with a comment in the status line =="
+echo "== the agent answers the question with a comment on screen =="
 wait_writes 1
-caption "agent: answers in the status line — the text stays as it is"
+caption "agent: answers with a note on screen — the text stays as it is"
 wait "$AGENT" || {
   echo "scripted agent failed:" >&2
   cat tmp/rec-agent.out >&2

@@ -59,7 +59,7 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 bin/atm status >/dev/null 2>&1 || die_no_session
-# dismiss the "Press ENTER" message the start notification left behind
+# flush any pending input before capturing (plugin floats never prompt)
 docker exec "$CONTAINER" tmux send-keys -t 0 Enter
 sleep 0.4
 
@@ -72,8 +72,11 @@ capture() { # $1 = label
 capture "collaboration enabled, buffer untouched"
 
 echo ""
-echo "== agent: replace the last line with 'Watch me type live.' =="
-bin/atm push --expect "Hello from the human." --text "Watch me type live." --timeout 30 >tmp/demo-submit.out 2>&1 || {
+echo "== agent: claim the last line, replace it with 'Watch me type live.' =="
+CID="$(bin/atm claim --expect "Hello from the human." \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["claim_id"])')"
+bin/atm push --claim "$CID" --expect "Hello from the human." --text "Watch me type live." \
+  --timeout 30 >tmp/demo-submit.out 2>&1 || {
   echo "write failed:"
   cat tmp/demo-submit.out
   exit 1
@@ -82,11 +85,14 @@ sleep 0.4
 capture "write applied to the live buffer"
 
 echo ""
-echo "== the agent keeps typing where it ended =="
-bin/atm type "One word at a time, while you watch." --timeout 30 >tmp/demo-agent.out 2>&1 &
+echo "== the agent claims the tail and keeps typing where it ended =="
+CID="$(bin/atm claim --expect "Watch me type live." --insert-after \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["claim_id"])')"
+bin/atm push --claim "$CID" --expect "" --text " One word at a time, while you watch." \
+  --timeout 30 >tmp/demo-agent.out 2>&1 &
 FAKE=$!
 sleep 0.45
-capture "mid-typing: the @agent caret follows the words"
+capture "mid-typing: the claimed region (A gutter) fills with words"
 wait "$FAKE"
 FAKE_RC=$?
 if [ "$FAKE_RC" -ne 0 ]; then
@@ -97,7 +103,7 @@ fi
 
 echo ""
 echo "== final screen =="
-capture "sentence complete; the @agent caret sits at the end"
+capture "sentence complete; the written region keeps its sticky A gutter"
 
 echo ""
 echo "== proof the FILE on disk is untouched (agent edits live in the buffer) =="

@@ -1,7 +1,7 @@
 -- Recording probe, evaluated in the recorded nvim once per frame (see
 -- demo/rec_capture.sh). Returns "<you row> <you col> <agent row> <agent col>
 -- <mode>": 1-based terminal cells of the human's cursor and of the agent's
--- caret (0 0 when there is none on screen).
+-- claimed region (its start; 0 0 when none is on screen).
 local api = vim.api
 
 -- the screen cell of byte column `col` (0-based) in line `lnum` of `win`;
@@ -34,12 +34,30 @@ local ar, ac = 0, 0
 local ok, session = pcall(function()
   return require("agent_type")._session
 end)
-local caret = ok and session.caret and session.caret()
-if caret then
-  for _, win in ipairs(api.nvim_list_wins()) do
-    if api.nvim_win_get_buf(win) == caret.buf then
-      ar, ac = cell(win, caret.lnum, caret.col)
-      break
+-- the agent has no caret any more: its place is the claimed region it is
+-- writing (or has claimed) — report that region's start cell
+if ok and session.regions then
+  local anchor_ns = api.nvim_create_namespace("agent_type_anchor")
+  for _, region in ipairs(session.regions()) do
+    if
+      region.status == "claimed"
+      or region.status == "editing"
+      or region.status == "interrupted"
+      or region.status == "pending"
+      or region.status == "sticky"
+    then
+      local pos = api.nvim_buf_get_extmark_by_id(region.buf, anchor_ns, region.left, {})
+      if pos and #pos == 2 then
+        for _, win in ipairs(api.nvim_list_wins()) do
+          if api.nvim_win_get_buf(win) == region.buf then
+            ar, ac = cell(win, pos[1] + 1, pos[2])
+            break
+          end
+        end
+      end
+      if ar > 0 then
+        break
+      end
     end
   end
 end

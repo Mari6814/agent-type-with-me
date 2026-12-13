@@ -7,7 +7,7 @@ behind bin/atm.
 - comment: the human types a comment on the intro; the agent replaces the
   comment and the paragraph with the rewrite, typed live, with a note. The
   human asks a question further down meanwhile; the agent answers with only
-  a note in the status line, leaving the text alone.
+  a note on screen, leaving the text alone.
 - interrupt: the human marks the intro and sends it with :'<,'>AgentType;
   start the rewrite and touch --started so the human can type INTO the text
   being written. That call fails with interrupted_by_human and the
@@ -63,13 +63,14 @@ def scenario_comment(
     """Answer a typed comment with an edit, and a typed question with only a note."""
     wait_change(d, COMMENT)
     time.sleep(0.8)  # a real agent reads before it writes
+    claim_id = core.claim(d, COMMENT + "\n" + INTRO, timeout=60)["claim_id"]
     if started is not None:
         started.touch()
     resp = core.push(
         d,
         COMMENT + "\n" + INTRO,
         REWRITE,
-        extra={"note": "rewrote the intro as one sentence"},
+        extra={"claim": claim_id, "note": "rewrote the intro as one sentence"},
         timeout=60,
     )
     transcript.append({"comment": COMMENT, "revision": resp["revision"]})
@@ -84,9 +85,11 @@ def scenario_comment(
 def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path) -> dict[str, Any]:
     """Rewrite the marked paragraph; the human types into the text being written."""
     ch = wait_change(d, prompt=True)
+    core.consume(d, ch["id"], timeout=30)
+    claim_id = core.claim(d, ch["text"], timeout=30)["claim_id"]
     started.touch()
     try:
-        core.push(d, ch["text"], ONE_SENTENCE, timeout=30)
+        core.push(d, ch["text"], ONE_SENTENCE, extra={"claim": claim_id}, timeout=30)
     except core.AtmError as exc:
         if "interrupted_by_human" not in str(exc):
             raise
@@ -103,10 +106,11 @@ def scenario_interrupt(d: Path, transcript: list[dict[str, Any]], started: Path)
         start = text.index("## Intro\n\n") + len("## Intro\n\n")
         current = text[start : text.index("\n\n## Flags", start)]
         try:
-            resp = core.push(d, current, ONE_SENTENCE, timeout=30)
+            claim_id = core.claim(d, current, timeout=30)["claim_id"]
+            resp = core.push(d, current, ONE_SENTENCE, extra={"claim": claim_id}, timeout=30)
             break
         except core.AtmError as exc:
-            if "stale_" not in str(exc):
+            if not any(s in str(exc) for s in ("stale_", "claim_lost", "no_such_claim")):
                 raise
             time.sleep(0.5)  # the human is still typing: read again, retry
     else:

@@ -10,16 +10,20 @@ Text is the address, the agent never sends a position:
     atm wait                                  # block until the human edits/asks
     atm changes                               # what they changed since you looked
     atm cat [BUFFER]                          # live buffer text, unsaved edits included
-    atm push --expect "<current text>" --text "<new text>" [--note "why"]
-    atm type "more words "                    # keep typing where a push ended
+    atm consume --id N                        # take an ask in: delete it, edit nothing
+    atm claim --expect "<current text>"       # claim the region you may write into
+    atm push --claim N --expect "<claimed text>" --text "<new text>" [--note "why"]
+    atm release --claim N                     # give a claim back, unwritten
     atm note "the answer"                     # a comment for the human, nothing typed
     atm install-mcp                           # wire opencode & claude in this repo
     atm uninstall-mcp                         # remove that wiring again
 
-`push` only goes through when the expected text is in the buffer exactly as
-quoted: if the human edited it first, the call fails with stale_text and the
-agent re-reads. If the human types INSIDE the text the agent is writing, nvim
-stops that write and undoes it (interrupted_by_human).
+Writes only ever happen inside a claimed region: `claim` anchors the region
+(its gutter `A` is the interruption border), and `push --claim` replaces
+text inside it. `push` only goes through when the expected text is in the
+claimed region exactly as quoted: if the human edited it first, the call
+fails with stale_text and the agent re-reads. If the human types INSIDE the
+claimed region, nvim stops that write and undoes it (interrupted_by_human).
 
 Every human edit is a change; its lines carry a dot for the human until the
 agent has read it (`changes`, or `cat` of that buffer). Nothing is closed:
@@ -53,7 +57,10 @@ log = logging.getLogger("atm")
 def _value(inline: str | None, from_file: Path | None, default: str = "") -> str:
     """Return the text of a --text/--expect option or its --*-file twin."""
     if from_file is not None:
-        return from_file.read_text(encoding="utf-8")
+        try:
+            return from_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise core.AtmError(f"cannot read {from_file}: {exc}") from exc
     return inline if inline is not None else default
 
 
@@ -69,21 +76,36 @@ def handle_status(args: argparse.Namespace) -> int:
     d = core.find_dir(args.dir)
     state = core.load_state(d)
     if args.json:
-        print(json.dumps(state, indent=2))
+        out = dict(state)
+        out["stale_heartbeat"] = core.stale_heartbeat(state)
+        print(json.dumps(out, indent=2))
         return 0
-    caret = state.get("caret")
+    print(f"mode:          {state.get('mode', 'auto')}")
     print(f"revision:      {state.get('revision')}")
-    where = f"buffer {caret['buf']}, line {caret['lnum']}" if caret else "(nothing typed yet)"
+    regions = state.get("regions") or []
+    by_status: dict[str, list[Any]] = {}
+    for r in regions:
+        by_status.setdefault(str(r.get("status")), []).append(r.get("id"))
+    if regions:
+        where = (
+            "; ".join(
+                f"{status} " + ", ".join(str(i) for i in by_status[status])
+                for status in ("claimed", "pending", "sticky", "interrupted", "editing")
+                if status in by_status
+            )
+            or "none open"
+        )
+    else:
+        where = "(nothing claimed yet)"
     if state.get("writing"):
         where += " (typing now)"
-    print(f"agent typing:  {where}")
+    print(f"agent regions: {where}")
     print("buffers:")
     for line in _buffer_lines(state):
         print("  " + line)
     print(f"unread changes: {state.get('changes_unread', 0)}")
-    scratch = state.get("scratch")
-    if scratch:
-        print(f"scratch:       {scratch.get('style')}, {scratch.get('lines')} lines")
+    if core.stale_heartbeat(state):
+        print("heartbeat:     STALE (nvim may have crashed or be blocked)")
     print(f"session:       {d}")
     return 0
 
@@ -110,7 +132,10 @@ def handle_cat(args: argparse.Namespace) -> int:
     d = core.find_dir(args.dir)
     core.wait_idle(d)  # read the finished text, not a write half typed
     state = core.load_state(d)
-    unread = core.changes(d)
+    try:
+        unread = core.changes(d)
+    except core.AtmError:
+        unread = []  # corrupt ledger: still serve the text; dots clear once it heals
     if args.buffer is not None:
         nr = core.resolve_buffer(state, args.buffer)
         sys.stdout.write(core.read_buffer(d, nr))
@@ -125,8 +150,8 @@ def handle_cat(args: argparse.Namespace) -> int:
 
 
 def handle_push(args: argparse.Namespace) -> int:
-    """Replace the expected text with the new text; print the response."""
-    extra: dict[str, Any] = {}
+    """Replace the expected text inside the claimed region; print the response."""
+    extra: dict[str, Any] = {"claim": args.claim}
     buf = _buffer_arg(args)
     if buf is not None:
         extra["buf"] = buf
@@ -143,15 +168,36 @@ def handle_push(args: argparse.Namespace) -> int:
     return 0
 
 
-def handle_type(args: argparse.Namespace) -> int:
-    """Type TEXT where the last write ended; print the response."""
-    resp = core.type_text(
+def handle_claim(args: argparse.Namespace) -> int:
+    """Claim the region to write into; print the claim id and region."""
+    extra: dict[str, Any] = {}
+    buf = _buffer_arg(args)
+    if buf is not None:
+        extra["buf"] = buf
+    if args.change is not None:
+        extra["change"] = args.change
+    if args.insert_after:
+        extra["insert_after"] = True
+    resp = core.claim(
         core.find_dir(args.dir),
-        args.text,
-        buf=_buffer_arg(args),
-        note=args.note,
+        _value(args.expect, args.expect_file),
+        extra=extra,
         timeout=args.timeout,
     )
+    print(json.dumps(resp))
+    return 0
+
+
+def handle_release(args: argparse.Namespace) -> int:
+    """Give a claim back, unwritten; print the response."""
+    resp = core.release(core.find_dir(args.dir), args.claim, timeout=args.timeout)
+    print(json.dumps(resp))
+    return 0
+
+
+def handle_consume(args: argparse.Namespace) -> int:
+    """Consume an ask: delete that change without editing its text."""
+    resp = core.consume(core.find_dir(args.dir), args.id, timeout=args.timeout)
     print(json.dumps(resp))
     return 0
 
@@ -237,23 +283,28 @@ def _session_dir_option(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _expect_options(p: argparse.ArgumentParser, *, required: bool = True) -> None:
+    """Add --expect/--expect-file to a subcommand."""
+    expect = p.add_mutually_exclusive_group(required=required)
+    expect.add_argument(
+        "--expect", default=None, help="the text to quote, exactly as in the buffer"
+    )
+    expect.add_argument(
+        "--expect-file", type=Path, default=None, help="file holding the text to quote"
+    )
+
+
 def _text_options(
     p: argparse.ArgumentParser, *, expect_required: bool, text_required: bool
 ) -> None:
     """Add --expect/--expect-file and --text/--text-file to a subcommand."""
-    expect = p.add_mutually_exclusive_group(required=expect_required)
-    expect.add_argument(
-        "--expect", default=None, help="the text to replace, quoted exactly as in the buffer"
-    )
-    expect.add_argument(
-        "--expect-file", type=Path, default=None, help="file holding the text to replace"
-    )
+    _expect_options(p, required=expect_required)
     text = p.add_mutually_exclusive_group(required=text_required)
     text.add_argument("--text", default=None, help="the new text (empty removes the old text)")
     text.add_argument("--text-file", type=Path, default=None, help="file holding the new text")
 
 
-def _timeout_option(p: argparse.ArgumentParser, default: float, help_text: str) -> None:
+def _timeout_option(p: argparse.ArgumentParser, default: float | None, help_text: str) -> None:
     p.add_argument("--timeout", type=float, default=default, help=help_text)
 
 
@@ -280,27 +331,51 @@ def _read_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
 
 
 def _write_commands(sub: argparse._SubParsersAction[argparse.Namespace]) -> None:
-    """Commands that type, comment or wait: push, type, note, wait."""
+    """Commands that claim, write, comment or wait: claim, push, release, consume, note, wait."""
     note_help = "short comment shown to the human with the write (at most 80 bytes)"
-    p = sub.add_parser("push", help="replace text: it must match --expect exactly once")
-    _text_options(p, expect_required=True, text_required=False)
+    p = sub.add_parser("claim", help="claim the region you may write into")
+    _expect_options(p)
+    p.add_argument("--buffer", default=None, help="which buffer: number, file name or path")
+    p.add_argument(
+        "--change", type=int, default=None, help="scope the quote to this change's lines"
+    )
+    p.add_argument(
+        "--insert-after",
+        action="store_true",
+        help="claim a zero-width point after the quoted text (type an answer below a line)",
+    )
+    _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
+    _session_dir_option(p)
+    p.set_defaults(func=handle_claim)
+
+    p = sub.add_parser("push", help="write inside a claimed region (--claim from `atm claim`)")
+    _text_options(p, expect_required=True, text_required=True)
+    p.add_argument(
+        "--claim", type=int, required=True, help="the claimed region id (from `atm claim`)"
+    )
     p.add_argument("--buffer", default=None, help="which buffer: number, file name or path")
     p.add_argument("--note", default=None, help=note_help)
-    _timeout_option(p, 15.0, "seconds to wait for nvim")
+    _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
     _session_dir_option(p)
     p.set_defaults(func=handle_push)
 
-    p = sub.add_parser("type", help="keep typing word-sized text where the last write ended")
-    p.add_argument("text", help="the words to type (at most 200 bytes)")
-    p.add_argument("--buffer", default=None, help="which buffer: number, file name or path")
-    p.add_argument("--note", default=None, help=note_help)
-    _timeout_option(p, 15.0, "seconds to wait for nvim")
+    p = sub.add_parser("release", help="give a claim back without writing into it")
+    p.add_argument("--claim", type=int, required=True, help="the claimed region id")
+    _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
     _session_dir_option(p)
-    p.set_defaults(func=handle_type)
+    p.set_defaults(func=handle_release)
+
+    p = sub.add_parser(
+        "consume", help="take an ask in: delete that change without editing its text"
+    )
+    p.add_argument("--id", type=int, required=True, help="the change id (see atm changes)")
+    _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
+    _session_dir_option(p)
+    p.set_defaults(func=handle_consume)
 
     p = sub.add_parser("note", help="show the human a comment; nothing is typed")
     p.add_argument("text", help="the comment (at most 80 bytes)")
-    _timeout_option(p, 15.0, "seconds to wait for nvim")
+    _timeout_option(p, None, "seconds to wait for nvim (push: past typing cap)")
     _session_dir_option(p)
     p.set_defaults(func=handle_note)
 

@@ -201,61 +201,155 @@ function M.default_dir()
   return tmp .. "/type-with-me/" .. M.session_key(M.project_root(uv.cwd() or "."))
 end
 
--- Characters of `now` that are not part of `was`. With the text the agent
--- typed as `was` and the current block as `now`, this is exactly what the
--- human typed inside the agent's block (common prefix and suffix are trimmed
--- first, so the alignment only ever runs on the small edited middle).
+-- Split a string into UTF-8 characters (each as its byte string). Invalid
+-- bytes are treated as single-byte characters so splitting never loses bytes.
+function M.utf8_chars(s)
+  local chars = {}
+  local i = 1
+  while i <= #s do
+    local b = s:byte(i)
+    local len = 1
+    if b >= 0xF0 then
+      len = 4
+    elseif b >= 0xE0 then
+      len = 3
+    elseif b >= 0xC0 then
+      len = 2
+    end
+    if len > 1 then
+      local ok = i + len - 1 <= #s
+      if ok then
+        for j = 1, len - 1 do
+          local cb = s:byte(i + j)
+          if not cb or cb < 0x80 or cb > 0xBF then
+            ok = false
+            break
+          end
+        end
+      end
+      if not ok then
+        len = 1
+      end
+    end
+    chars[#chars + 1] = s:sub(i, i + len - 1)
+    i = i + len
+  end
+  return chars
+end
+
+-- Truncate to at most `max` bytes without splitting a UTF-8 character, so
+-- the result is always valid UTF-8 when the input is.
+function M.truncate_bytes(s, max)
+  if #s <= max then
+    return s
+  end
+  local cut = max
+  while cut > 0 do
+    local b = s:byte(cut)
+    if b and b >= 0x80 and b <= 0xBF then
+      cut = cut - 1 -- continuation byte: back off to the character's lead
+    elseif b and b >= 0xC0 then
+      local need = b >= 0xF0 and 4 or (b >= 0xE0 and 3 or 2)
+      if cut + need - 1 > max then
+        cut = cut - 1 -- the character straddles the cut: drop it whole
+      end
+      break
+    else
+      break
+    end
+  end
+  return s:sub(1, cut)
+end
+
+-- Characters of `now` that are not part of `was`, character-aligned. With
+-- the text the agent typed as `was` and the current block as `now`, this is
+-- what the human typed inside the agent's block: an LCS alignment over
+-- characters (never bytes, so it cannot emit half a character), emitting
+-- every inserted character of each non-matching run — replacement runs
+-- therefore keep the human's segment whole instead of filtering it through
+-- whatever letters the agent happened to share.
 function M.human_insertions(was, now)
-  local limit = math.min(#was, #now)
+  local a_all = M.utf8_chars(was)
+  local b_all = M.utf8_chars(now)
+  -- trim the common prefix/suffix first: alignments anchored in the middle
+  -- are where a full-string LCS misaligns a mid-region insertion (duplicating
+  -- the agent's surrounding fragment into the keep set)
   local p = 0
-  while p < limit and was:byte(p + 1) == now:byte(p + 1) do
+  while p < math.min(#a_all, #b_all) and a_all[p + 1] == b_all[p + 1] do
     p = p + 1
   end
   local s = 0
-  while s < limit - p and was:byte(#was - s) == now:byte(#now - s) do
+  while s < math.min(#a_all, #b_all) - p and a_all[#a_all - s] == b_all[#b_all - s] do
     s = s + 1
   end
-  local wm = was:sub(p + 1, #was - s)
-  local nm = now:sub(p + 1, #now - s)
-  if wm == "" then
-    return nm
+  local a, b = {}, {}
+  for i = p + 1, #a_all - s do
+    a[#a + 1] = a_all[i]
   end
-  if nm == "" then
+  for i = p + 1, #b_all - s do
+    b[#b + 1] = b_all[i]
+  end
+  local n, m = #a, #b
+  if n == 0 then
+    return table.concat(b)
+  end
+  if m == 0 then
     return ""
   end
-  if #wm * #nm > 250000 then
+  if n * m > 250000 then
     -- too large to align: keep everything rather than risk human text
-    return nm
+    return table.concat(b)
   end
-  local n, m = #wm, #nm
   local dp = {}
   for i = 0, n + 1 do
     dp[i] = {}
   end
   for i = n, 1, -1 do
     for j = m, 1, -1 do
-      if wm:byte(i) == nm:byte(j) then
+      if a[i] == b[j] then
         dp[i][j] = 1 + (dp[i + 1][j + 1] or 0)
       else
         dp[i][j] = math.max(dp[i + 1][j] or 0, dp[i][j + 1] or 0)
       end
     end
   end
-  local out = {}
-  local i, j = 1, 1
-  while i <= n and j <= m do
-    if wm:byte(i) == nm:byte(j) then
-      i, j = i + 1, j + 1
+  -- backtrack into an op list (match / delete / insert), then emit the
+  -- inserted characters of every non-matching run, in order
+  local ops = {}
+  local i, j = n, m
+  while i > 0 and j > 0 do
+    if a[i] == b[j] and dp[i][j] == 1 + (dp[i + 1][j + 1] or 0) then
+      ops[#ops + 1] = { kind = "match" }
+      i, j = i - 1, j - 1
     elseif (dp[i + 1][j] or 0) >= (dp[i][j + 1] or 0) then
-      i = i + 1
+      ops[#ops + 1] = { kind = "delete" }
+      i = i - 1
     else
-      out[#out + 1] = nm:sub(j, j)
-      j = j + 1
+      ops[#ops + 1] = { kind = "insert", ch = b[j] }
+      j = j - 1
     end
   end
-  while j <= m do
-    out[#out + 1] = nm:sub(j, j)
-    j = j + 1
+  while i > 0 do
+    ops[#ops + 1] = { kind = "delete" }
+    i = i - 1
+  end
+  while j > 0 do
+    ops[#ops + 1] = { kind = "insert", ch = b[j] }
+    j = j - 1
+  end
+  local out = {}
+  local k = #ops
+  while k >= 1 do
+    if ops[k].kind == "match" then
+      k = k - 1
+    else
+      while k >= 1 and ops[k].kind ~= "match" do
+        if ops[k].kind == "insert" then
+          out[#out + 1] = ops[k].ch
+        end
+        k = k - 1
+      end
+    end
   end
   return table.concat(out)
 end

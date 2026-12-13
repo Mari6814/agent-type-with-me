@@ -2,13 +2,13 @@
 """Render the recorder's frames (demo/rec_capture.sh) into an animated GIF.
 
 A frame is a plain-text capture of the real nvim TUI followed by markers:
-when it was taken, where nvim says the human's cursor and the agent's caret
-are, and the caption the recording script set. The renderer draws what a
-plain capture cannot carry: an orange block + "you" tag (left margin) for
-the human's cursor, a green block + "agent" tag (right margin) for the
-agent's caret, the tint of the
-text the agent is typing, and a caption bar saying who does what. Frames
-play at the speed they were recorded.
+when it was taken, where nvim says the human's cursor and the agent's
+claimed region are, and the caption the recording script set. The renderer
+draws what a plain capture cannot carry: an orange block + "you" tag (left
+margin) for the human's cursor, a green block + "agent" tag (right margin)
+at the claimed region's start, the tint of regions carrying the `A` gutter,
+and a caption bar saying who does what. Frames play at the speed they were
+recorded.
 """
 
 from __future__ import annotations
@@ -25,10 +25,9 @@ BG = (24, 24, 27)
 FG = (214, 214, 214)
 DIM = (95, 95, 95)  # the ~ filler lines and the line numbers
 YOU = (255, 160, 60)  # the human's cursor, tag and captions
-AGENT = (110, 210, 120)  # the agent's caret, tag and captions
-INTERRUPTED = (240, 90, 90)
-REGION_BG = (34, 52, 40)  # the text the agent is typing right now
-PENDING_BG = (60, 46, 24)  # the human's changes the agent has not handled
+AGENT = (110, 210, 120)  # the agent's claimed region, tag and captions
+REGION_BG = (34, 52, 40)  # lines carrying the agent's A gutter
+PENDING_BG = (60, 46, 24)  # the human's changes the agent has not read yet
 NOTE = (150, 190, 255)  # the agent's comment in the message line
 BAR_BG = (40, 40, 46)
 
@@ -50,7 +49,6 @@ BOLD_PATHS = [
 ]
 
 NUM_PREFIX = re.compile(r"^( *\d+ )")
-REGION_LABEL = re.compile(r"@agent typing (\d+)-(\d+)")
 
 
 @dataclass(frozen=True)
@@ -98,9 +96,7 @@ def parse_frame(raw: str) -> Frame:
 
 def line_color(line: str) -> tuple[int, int, int]:
     """Pick a color for one screen line."""
-    if "(interrupted)" in line:
-        return INTERRUPTED
-    if line.startswith("agent: "):
+    if line.lstrip("│ ").startswith("agent: "):
         return NOTE
     if line.startswith("~") or set(line.strip()) == {"~"}:
         return DIM
@@ -184,12 +180,11 @@ class Painter:
         rows = frame.text.split("\n")
         img = Image.new("RGB", (self.width, self.height), BG)
         draw = ImageDraw.Draw(img)
-        region = REGION_LABEL.search(frame.text)
         for y, line in enumerate(rows, start=1):
             bg = None
             if "•" in line[:8]:
                 bg = PENDING_BG
-            if region and int(region[1]) <= y <= int(region[2]):
+            if line[:1] == "A":
                 bg = REGION_BG
             if bg:
                 x0, y0 = self.xy(y, 1)
